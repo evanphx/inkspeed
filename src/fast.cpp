@@ -133,6 +133,9 @@ Kernel& kernel_cache(const std::string& key, const std::function<Kernel()>& make
 // READ: depth read (+ cross-pass message and controller) + input norm, one threadgroup per
 // (row, source). Optional prologue (`conv`) computes the partial as the attention conv +
 // residual of the visit tail. Serves the attention input, the MLP input and the final hidden.
+// Threads per (row, source) in READ: D = 2304 = 768 x 3 values a thread, except the attention
+// message read, which measured faster at 256 x 9.
+
 struct ReadSpec {
   int nb;        // blocks read incl. the partial (0 = no read: the partial itself)
   int nq;        // read queries (1 or 3; source i reads query nq == 1 ? 0 : i)
@@ -143,6 +146,7 @@ struct ReadSpec {
   bool conv;     // partial = f32(bf16(conv(attn))) + (boundary ? 0 : x)
   bool boundary;
   bool fp4 = false;  // also emit the FP4-rounded output (expert input) and its outer scale
+  int threads() const { return p && !conv ? 256 : 768; }
   std::string key() const {
     std::ostringstream o;
     o << "read_nb" << nb << "_q" << nq << "_w" << nw << "_s" << nsrc << "_p" << p << "_m" << mq_base
@@ -169,15 +173,15 @@ Kernel make_read(const ReadSpec& s) {
 
   std::ostringstream src;
   float rsd = 1.0f / std::sqrt(static_cast<float>(D)), sq5 = std::sqrt(5.0f), eps = 1e-6f;
-  src << "constexpr int D = " << D << ", NT = 256, E = D / NT, NB = " << s.nb << ", P = " << s.p
-      << ";\n"
+  src << "constexpr int D = " << D << ", NT = " << s.threads() << ", E = D / NT, NB = " << s.nb
+      << ", P = " << s.p << ", NSG = NT / 32;\n"
       << "const float RSD = " << flit(rsd) << ", EPS = " << flit(eps) << ";\n"
       << R"(
   uint row = threadgroup_position_in_grid.x, src = threadgroup_position_in_grid.y;
   uint t = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
   uint lane = thread_index_in_simdgroup;
   const int W = x_shape[1];
-  threadgroup float scratch[256];
+  threadgroup float scratch[1024];
   float part[E];
 )";
   if (s.conv) {
@@ -226,7 +230,7 @@ Kernel make_read(const ReadSpec& s) {
     acc[b] = ss;
     acc[NB + b] = dt;
   }
-  tg_sum<2 * NB>(acc, scratch, sg, lane, 8);
+  tg_sum<2 * NB>(acc, scratch, sg, lane, NSG);
   float inv[NB], sc[NB], m = -INFINITY;
   for (int b = 0; b < NB; ++b) {
     inv[b] = metal::precise::rsqrt(acc[b] / D + EPS);
@@ -255,7 +259,7 @@ Kernel make_read(const ReadSpec& s) {
       for (int e = 0; e < E; ++e) dt += st[p][e] * mq[(MQB + src) * D + t + e * NT];
       a2[p] = dt;
     }
-    tg_sum<P>(a2, scratch, sg, lane, 8);
+    tg_sum<P>(a2, scratch, sg, lane, NSG);
     float mm = -INFINITY;
     for (int p = 0; p < P; ++p) { a2[p] *= RSD; mm = max(mm, a2[p]); }
     float zz = 0;
@@ -269,7 +273,7 @@ Kernel make_read(const ReadSpec& s) {
     // controller inputs; the down / forget-gain / norm kernels run spread over the GPU
     float a3[2] = {0, 0};
     for (int e = 0; e < E; ++e) { a3[0] += h[e] * h[e]; a3[1] += msg[e] * msg[e]; }
-    tg_sum<2>(a3, scratch, sg, lane, 8);
+    tg_sum<2>(a3, scratch, sg, lane, NSG);
     float ih = metal::precise::rsqrt(a3[0] / D + EPS), im = metal::precise::rsqrt(a3[1] / D + EPS);
     int o = (src * W + row) * D;
     for (int e = 0; e < E; ++e) {
@@ -281,12 +285,12 @@ Kernel make_read(const ReadSpec& s) {
     }
   }
 )";
-    return mx::fast::metal_kernel("inkspeed_" + s.key(), in, out, src.str(), kCommon);
+    return mx::fast::metal_kernel("inkspeed_t" + std::to_string(s.threads()) + "_" + s.key(), in, out, src.str(), kCommon);
   }
   src << "  const int wi = " << (s.nw == 1 ? "0" : "int(src)") << ";\n" << R"(
   float a4[1] = {0};
   for (int e = 0; e < E; ++e) a4[0] += h[e] * h[e];
-  tg_sum<1>(a4, scratch, sg, lane, 8);
+  tg_sum<1>(a4, scratch, sg, lane, NSG);
   float iv = metal::precise::rsqrt(a4[0] / D + EPS);
   float ov[E], pk = 0;
   for (int e = 0; e < E; ++e) {
@@ -298,13 +302,13 @@ Kernel make_read(const ReadSpec& s) {
   }
 )";
   if (s.fp4) src << R"(
-  float peak = tg_max(pk, scratch, sg, lane, 8);
+  float peak = tg_max(pk, scratch, sg, lane, NSG);
   for (int e = 0; e < E; ++e) xin[row * D + t + e * NT] = fp4_lane(ov[e], peak, lane);
   if (t == 0) rs[row] = peak / 1536.0f;
 )";
   src << R"(
 )";
-  return mx::fast::metal_kernel("inkspeed_" + s.key(), in, out, src.str(), kCommon);
+  return mx::fast::metal_kernel("inkspeed_t" + std::to_string(s.threads()) + "_" + s.key(), in, out, src.str(), kCommon);
 }
 
 // Controller, spread over the GPU (each weight byte read by many cores in parallel):
@@ -1047,9 +1051,11 @@ Kernel make_exp_down_shared() {
 
 // Wide-load NVFP4 expert kernels: each lane streams 16-byte chunks (32 weights) of a row, 8 lanes
 // per gate/up row (72 chunks = 9 steps) and 4 lanes per down row (36 chunks = 9 steps).
-Kernel make_exp_gu4() {
-  const char* src = R"(
-  constexpr int D = 2304, I = 1152, K = 8, RPT = 32, TPS = 2 * I / RPT;
+// NSG simdgroups per threadgroup, 4 rows each.
+Kernel make_exp_gu4(int NSG) {
+  std::ostringstream src;
+  src << "constexpr int RPT = " << 4 * NSG << ";\n" << R"(
+  constexpr int D = 2304, I = 1152, K = 8, TPS = 2 * I / RPT;
   uint tg = threadgroup_position_in_grid.x;
   uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
   int slot = tg / TPS, rb = tg % TPS;
@@ -1111,9 +1117,9 @@ Kernel make_exp_gu4() {
     mid[slot * I + (rb * RPT + sg * 4) / 2 + lane / 16] = rbf(a * b);
   }
 )";
-  return mx::fast::metal_kernel("inkspeed_exp_gu4",
+  return mx::fast::metal_kernel("inkspeed_exp_gu4_" + std::to_string(NSG),
                                 {"sc", "bias", "xin", "rs", "codes", "scales", "o13"},
-                                {"mid", "ex", "prob", "rid"}, src,
+                                {"mid", "ex", "prob", "rid"}, src.str(),
                                 std::string(kCommon) + kExpertHeader);
 }
 
@@ -1177,9 +1183,11 @@ Kernel make_exp_gu4_mem() {  // diagnostic: same loads, no arithmetic
                                 std::string(kCommon) + kExpertHeader);
 }
 
-Kernel make_exp_down4() {  // FP4-round the slot's activation (per threadgroup) + down products
-  const char* src = R"(
-  constexpr int D = 2304, I = 1152, CPT = 64, TPS = D / CPT, NB = I / 16;
+// CPT output channels per threadgroup (4 lanes a channel, so 4 * CPT threads).
+Kernel make_exp_down4(int CPT) {  // FP4-round the slot's activation (per threadgroup) + down
+  std::ostringstream src;
+  src << "constexpr int CPT = " << CPT << ", NT = 4 * CPT, NSG = NT / 32;\n" << R"(
+  constexpr int D = 2304, I = 1152, TPS = D / CPT, NP = (I + NT - 1) / NT;
   uint tg = threadgroup_position_in_grid.x, t = thread_position_in_threadgroup.x;
   uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
   int slot = tg / TPS, cb = tg % TPS;
@@ -1190,14 +1198,16 @@ Kernel make_exp_down4() {  // FP4-round the slot's activation (per threadgroup) 
   int c = cb * CPT + sg * 8 + sub;
   const device uint4* w = (const device uint4*)(codes + (size_t)(e * D + c) * (I / 8));
   const device uchar* sw = scales + (size_t)(e * D + c) * (I / 16);
-  float pk = 0;
-  for (int j = t; j < I; j += 256) pk = max(pk, abs(mid[slot * I + j]));
-  float peak = tg_max(pk, scratch, sg, lane, 8);
-  if (t < uint(NB)) {
-    float x[16];
-    for (int q = 0; q < 16; ++q) x[q] = mid[slot * I + t * 16 + q];
-    fp4_block(x, peak);
-    for (int q = 0; q < 16; ++q) xs[t * 16 + q] = x[q];
+  float mv[NP], pk = 0;
+  for (int j = 0; j < NP; ++j) {
+    int k = t + NT * j;
+    mv[j] = k < I ? mid[slot * I + k] : 0.0f;
+    pk = max(pk, abs(mv[j]));
+  }
+  float peak = tg_max(pk, scratch, sg, lane, NSG);
+  for (int j = 0; j < NP; ++j) {  // 16-lane groups are 16-aligned blocks of the row
+    int k = t + NT * j;
+    if (k < I) xs[k] = fp4_lane(mv[j], peak, lane);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float acc = 0;
@@ -1218,8 +1228,9 @@ Kernel make_exp_down4() {  // FP4-round the slot's activation (per threadgroup) 
   acc += simd_shuffle_xor(acc, 2);
   if (ln == 0) y[slot * D + c] = rbf(acc * ((peak / 1536.0f) * o2[e]));
 )";
-  return mx::fast::metal_kernel("inkspeed_exp_down4", {"mid", "ex", "codes", "scales", "o2"},
-                                {"y"}, src, std::string(kCommon) + kExpertHeader);
+  return mx::fast::metal_kernel("inkspeed_exp_down4_" + std::to_string(CPT),
+                                {"mid", "ex", "codes", "scales", "o2"}, {"y"}, src.str(),
+                                std::string(kCommon) + kExpertHeader);
 }
 
 // Shared wide-load expert kernels for panels: one threadgroup per (distinct expert, row block);
@@ -1647,6 +1658,73 @@ Kernel make_panel(const PanelSpec& p) {
                                 src.str(), kPanelHeader);
 }
 
+// GU7: one-row-panel gate/up in the panel products' layout (one code word a lane, 32 lanes a
+// row, S simdgroups of RPS rows), with GU4's per-threadgroup top-8 and the SwiGLU epilogue.
+// Rows 2j / 2j+1 of an expert are the gate / up of mid output j.
+Kernel make_exp_gu7(int S) {
+  std::ostringstream src;
+  src << "constexpr int S = " << S << ";\n" << R"(
+  constexpr int D = 2304, I = 1152, K = 8, RPS = 2, TPS = 2 * I / (S * RPS);
+  uint tg = threadgroup_position_in_grid.x;
+  uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+  int slot = tg / TPS, tile = tg % TPS;
+  int r = slot / K, k = slot % K;
+  threadgroup uint e_tg;
+  if (sg == 0) {  // top-8 of (score + bias) for this row
+    float v[4];
+    bool used[4] = {false, false, false, false};
+    for (int i = 0; i < 4; ++i) v[i] = sc[r * 128 + lane * 4 + i] + bias[lane * 4 + i];
+    float z = 0, pk = 0; uint e = 0;
+    for (int j = 0; j < K; ++j) {
+      float best = -INFINITY; uint bi = 1000;
+      for (int i = 0; i < 4; ++i) if (!used[i] && v[i] > best) { best = v[i]; bi = lane * 4 + i; }
+      float m = simd_max(best);
+      uint idx = simd_min(best == m ? bi : 1000u);
+      if (idx / 4 == lane) used[idx % 4] = true;
+      float p = sc[r * 128 + idx];
+      z += p;
+      if (j == k) { e = idx; pk = p; }
+    }
+    if (lane == 0) {
+      e_tg = e;
+      if (tile == 0) { ex[slot] = e; prob[slot] = pk / (z + 1e-20f) * 8.0f; rid[slot] = r; }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint e = e_tg;
+  const uint n0 = tile * (S * RPS) + sg * RPS;
+  const device uint* wexp = codes + size_t(e) * 2 * I * (D / 8);
+  const device uchar* sexp = scales + size_t(e) * 2 * I * (D / 16);
+  const device float* xr = xin + r * D + 8 * lane;
+  float res[RPS] = {0, 0};
+  for (int b = 0; b < D / 256; ++b) {
+    float4 xa = *(const device float4*)(xr + 256 * b), xb = *(const device float4*)(xr + 256 * b + 4);
+    for (int q = 0; q < RPS; ++q) {
+      const uint n = n0 + q;
+      float sv = pn_e4m3(sexp[n * (D / 16) + 16 * b + lane / 2]) * 16384.0f;
+      float w8[8];
+      pn_e2m1x8(wexp[n * (D / 8) + 32 * b + lane], w8);
+      float a = (xa.x * w8[0] + xa.y * w8[1] + xa.z * w8[2] + xa.w * w8[3]) +
+                (xb.x * w8[4] + xb.y * w8[5] + xb.z * w8[6] + xb.w * w8[7]);
+      res[q] += sv * a;
+    }
+  }
+  float graw = simd_sum(res[0]), uraw = simd_sum(res[1]);
+  if (lane == 0) {
+    float s = rs[r] * o13[e];
+    float g = rbf(graw * s), u = rbf(uraw * s);
+    float a = 4.0f * metal::precise::tanh(g / 4.0f);
+    a = a * (1.0f / (1.0f + exp(-g)));
+    float bb = 25.0f * metal::precise::tanh(u / 25.0f);
+    mid[slot * I + n0 / 2] = rbf(a * bb);
+  }
+)";
+  return mx::fast::metal_kernel("inkspeed_exp_gu7_" + std::to_string(S),
+                                {"sc", "bias", "xin", "rs", "codes", "scales", "o13"},
+                                {"mid", "ex", "prob", "rid"}, src.str(),
+                                std::string(kCommon) + kExpertHeader + kPanelHeader);
+}
+
 Kernel make_exp_round() {  // FP4-round each routed activation row (needs the row's peak)
   const char* src = R"(
   constexpr int I = 1152;
@@ -1891,15 +1969,15 @@ static mx::array run_read(const ReadSpec& spec, std::vector<mx::array> inputs, i
     types.push_back(mx::float32);
   }
   (void)n_conv;
-  auto out = k(inputs, shapes, types, {256 * W, spec.nsrc, 1}, {256, 1, 1}, {}, std::nullopt,
-               false, {});
+  auto out = k(inputs, shapes, types, {spec.threads() * W, spec.nsrc, 1}, {spec.threads(), 1, 1}, {},
+               std::nullopt, false, {});
   int first_extra = spec.p ? 3 : 1;
   if (extra_out) extra_out->assign(out.begin() + first_extra, out.end());
   if (!spec.p) return out[0];
   int n = spec.nsrc;
   std::string tag = spec.conv ? "ctl.tail." : "ctl.read.";
   kbench.run(tag + "0read", [&] {
-    return k(kbench.dep(inputs), shapes, types, {256 * W, spec.nsrc, 1}, {256, 1, 1}, {},
+    return k(kbench.dep(inputs), shapes, types, {spec.threads() * W, spec.nsrc, 1}, {spec.threads(), 1, 1}, {},
              std::nullopt, false, {});
   });
   std::string gt = spec.conv ? "7t." : "1r.";
@@ -2110,12 +2188,23 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     auto& er = kernel_cache("exp_router2", [] { return make_exp_router(); });
     auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {64 * 64, 1, 1}, {64, 1, 1}, {},
                  std::nullopt, false, {})[0];
-    auto& g4 = kernel_cache("exp_gu4", [] { return make_exp_gu4(); });
-    auto go = g4({sc, router_bias_, xin, xrs, mx::reshape(gate_up_.codes, {-1}),
-                  mx::reshape(gate_up_.scales, {-1}), gate_up_.outer},
-                 {{W * 8, 1152}, {W * 8}, {W * 8}, {W * 8}},
-                 {mx::float32, mx::uint32, mx::float32, mx::uint32},
-                 {256 * W * 8 * 72, 1, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
+    sc = gputime::mark(sc, "8.w.router");
+    // gate/up: GU7 (panel layout) by default; INKSPEED_GU7_S=0 restores GU4
+    static int gs7 = std::getenv("INKSPEED_GU7_S") ? std::atoi(std::getenv("INKSPEED_GU7_S")) : 4;
+    std::vector<mx::array> go;
+    std::vector<mx::array> gin{sc, router_bias_, xin, xrs, mx::reshape(gate_up_.codes, {-1}),
+                               mx::reshape(gate_up_.scales, {-1}), gate_up_.outer};
+    std::vector<mx::Shape> gshapes{{W * 8, 1152}, {W * 8}, {W * 8}, {W * 8}};
+    std::vector<mx::Dtype> gtypes{mx::float32, mx::uint32, mx::float32, mx::uint32};
+    if (gs7 > 0) {
+      auto& g7 = kernel_cache("exp_gu7_" + std::to_string(gs7), [] { return make_exp_gu7(gs7); });
+      go = g7(gin, gshapes, gtypes, {32 * gs7 * W * 8 * (2304 / (2 * gs7)), 1, 1},
+              {32 * gs7, 1, 1}, {}, std::nullopt, false, {});
+    } else {
+      auto& g4 = kernel_cache("exp_gu4_8", [] { return make_exp_gu4(8); });
+      go = g4(gin, gshapes, gtypes, {256 * W * 8 * 72, 1, 1}, {256, 1, 1}, {}, std::nullopt,
+              false, {});
+    }
     if (W > 1 && std::getenv("INKSPEED_ROUTESTATS")) {  // distinct experts per verify visit
       static long visits = 0, distinct = 0;
       auto exv = go[1];
@@ -2126,11 +2215,14 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
         fprintf(stderr, "[routes] W=%d: %.1f distinct experts of %d routed slots per visit\n", W,
                 double(distinct) / visits, W * 8);
     }
-    auto& d4 = kernel_cache("exp_down4", [] { return make_exp_down4(); });
+    go[0] = gputime::mark(go[0], "8.w.gu");
+    static int cpt = std::getenv("INKSPEED_DOWN_CPT") ? std::atoi(std::getenv("INKSPEED_DOWN_CPT")) : 128;
+    auto& d4 = kernel_cache("exp_down4_" + std::to_string(cpt), [] { return make_exp_down4(cpt); });
     auto yv = d4({go[0], go[1], mx::reshape(down_.codes, {-1}), mx::reshape(down_.scales, {-1}),
                   down_.outer},
-                 {{W * 8, D}}, {mx::float32}, {256 * W * 8 * 36, 1, 1}, {256, 1, 1}, {},
-                 std::nullopt, false, {})[0];
+                 {{W * 8, D}}, {mx::float32}, {4 * cpt * W * 8 * (D / cpt), 1, 1}, {4 * cpt, 1, 1},
+                 {}, std::nullopt, false, {})[0];
+    yv = gputime::mark(yv, "8.w.dn");
     auto& ec = kernel_cache("exp_combine2", [] { return make_exp_combine(); });
     cb = ec({yv, go[2], residual, state(3, D), F.convw[3]}, {{1, W, D}, {1, 3 + W, D}},
             {mx::bfloat16, mx::float32}, {D, 1, 1}, {64, 1, 1}, {}, std::nullopt, false, {});
@@ -2356,7 +2448,7 @@ mx::array Layer::bench_experts(const mx::array& xin, const mx::array& sc, int W,
   auto rs = mx::full({W}, 0.01f);
   if (mode == "none") return mx::multiply(sc, mx::array(0.0f));
   if (mode == "gu" || mode == "dn") {
-    auto& g4 = kernel_cache("exp_gu4", [] { return make_exp_gu4(); });
+    auto& g4 = kernel_cache("exp_gu4_8", [] { return make_exp_gu4(8); });
     std::vector<mx::Shape> shapes{{W * 8, 1152}, {W * 8}, {W * 8}, {W * 8}};
     std::vector<mx::Dtype> types{mx::float32, mx::uint32, mx::float32, mx::uint32};
     if (mode == "gu")
@@ -2367,7 +2459,7 @@ mx::array Layer::bench_experts(const mx::array& xin, const mx::array& sc, int W,
     // down only: activation from the (cheap) input, experts from the scores' top indices
     auto ex = mx::astype(mx::reshape(mx::slice(mx::argsort(mx::negative(sc), -1), {0, 0}, {W, 8}), {-1}), mx::uint32);
     auto mid = mx::reshape(mx::slice(mx::tile(mx::reshape(xin, {W, 1, D_}), {1, 8, 1}), {0, 0, 0}, {W, 8, 1152}), {W * 8, 1152});
-    auto& d4 = kernel_cache("exp_down4", [] { return make_exp_down4(); });
+    auto& d4 = kernel_cache("exp_down4_64", [] { return make_exp_down4(64); });
     return d4({mid, ex, mx::reshape(down_.codes, {-1}), mx::reshape(down_.scales, {-1}), down_.outer},
               {{W * 8, D_}}, {mx::float32}, {256 * W * 8 * 36, 1, 1}, {256, 1, 1}, {},
               std::nullopt, false, {})[0];
@@ -2379,13 +2471,13 @@ mx::array Layer::bench_experts(const mx::array& xin, const mx::array& sc, int W,
   }
   if (mode == "wide" || mode == "mem") {
     auto& g4 = mode == "mem" ? kernel_cache("exp_gu4_mem", [] { return make_exp_gu4_mem(); })
-                             : kernel_cache("exp_gu4", [] { return make_exp_gu4(); });
+                             : kernel_cache("exp_gu4_8", [] { return make_exp_gu4(8); });
     auto go = g4({sc, router_bias_, xin, rs, mx::reshape(gate_up_.codes, {-1}),
                   mx::reshape(gate_up_.scales, {-1}), gate_up_.outer},
                  {{W * 8, 1152}, {W * 8}, {W * 8}, {W * 8}},
                  {mx::float32, mx::uint32, mx::float32, mx::uint32}, {256 * W * 8 * 72, 1, 1},
                  {256, 1, 1}, {}, std::nullopt, false, {});
-    auto& d4 = kernel_cache("exp_down4", [] { return make_exp_down4(); });
+    auto& d4 = kernel_cache("exp_down4_64", [] { return make_exp_down4(64); });
     return d4({go[0], go[1], mx::reshape(down_.codes, {-1}), mx::reshape(down_.scales, {-1}),
                down_.outer},
               {{W * 8, D_}}, {mx::float32}, {256 * W * 8 * 36, 1, 1}, {256, 1, 1}, {},
