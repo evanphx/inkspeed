@@ -780,6 +780,48 @@ inline float nvfp4_dot(const device uint* codes, const device uchar* scales, int
 }
 )";
 
+// ROUTER3: one threadgroup per expert, 3 simdgroups of 768 values each, 16-byte weight loads.
+Kernel make_exp_router3() {
+  const char* src = R"(
+  constexpr int D = 2304, SPAN = D / 3;
+  uint e = threadgroup_position_in_grid.x;
+  uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+  threadgroup float part[3][8];
+  const int W = fin_shape[1];
+  float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int it = 0; it < SPAN / 256; ++it) {
+    int kk = sg * SPAN + it * 256 + lane * 8;
+    uint4 wv = *(const device uint4*)(rw + e * D + kk);
+    float w[8];
+    for (int j = 0; j < 4; ++j) {
+      w[2 * j] = as_type<float>(wv[j] << 16);
+      w[2 * j + 1] = as_type<float>(wv[j] & 0xffff0000u);
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (r < W) {
+        uint4 xv = *(const device uint4*)(fin + r * D + kk);
+        float d = 0;
+        for (int j = 0; j < 4; ++j)
+          d += as_type<float>(xv[j] << 16) * w[2 * j] + as_type<float>(xv[j] & 0xffff0000u) * w[2 * j + 1];
+        a[r] += d;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    float v = simd_sum(a[r]);
+    if (lane == 0) part[sg][r] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && lane < uint(W)) {
+    float v = part[0][lane] + part[1][lane] + part[2][lane];
+    sc[lane * 128 + e] = 1.0f / (1.0f + exp(-v));
+  }
+)";
+  return mx::fast::metal_kernel("inkspeed_exp_router3", {"fin", "rw"}, {"sc"}, src);
+}
+
 Kernel make_exp_router() {  // scores[r, e] = sigmoid(fin[r] . router[e]); one simdgroup/expert
   const char* src = R"(
   constexpr int D = 2304;
@@ -1906,7 +1948,7 @@ struct Layer::FastWeights {
 const Layer::FastWeights& Layer::fast_weights() const {
   if (fw_) return *fw_;
   auto F = std::make_shared<FastWeights>();
-  if (sliding_) F->all = concat_rows({&q_, &r_, &gate_, &k_, &v_});
+  F->all = concat_rows({&q_, &r_, &gate_, &k_, &v_});
   if (!sliding_ || !controllers_.empty()) F->qrg = concat_rows({&q_, &r_, &gate_});
   for (int i = 0; i < 4; ++i) {  // [K, C] f32, materialized row-contiguous (weight() is a view)
     auto w = convs_[i].weight();
@@ -2015,6 +2057,9 @@ static mx::array run_read(const ReadSpec& spec, std::vector<mx::array> inputs, i
   return no[0];
 }
 
+mx::array fast_qmv(const mx::array& h, const Weight& w, int n_out, float cap, mx::Dtype out_t,
+                   int seg1 = 1 << 30, int seg2 = 1 << 30);
+
 mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitState& st,
                       const std::optional<mx::array>& msg_states, const mx::array& msg_queries,
                       bool tape) const {
@@ -2065,7 +2110,12 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   qin = gputime::mark(qin, "1.read" + std::string(msg ? "+msg" : ""));
   kbench.run("read." + kind, [&] { return run_read(rs, kbench.dep(rin), W, {}, nullptr, actrl); });
 
-  // 2. projections (MLX 4-bit products; rows concatenated so each row's bits are unchanged)
+  // 2. projections: MLX's 4-bit products (INKSPEED_QMV=1: ours, which measured no faster here),
+  // rows of the weights concatenated so one launch serves q|r|gate(|k|v)
+  static bool own_qmv = std::getenv("INKSPEED_QMV") && std::string(std::getenv("INKSPEED_QMV")) == "1";
+  auto proj = [&](const mx::array& in, const Weight& w) {
+    return own_qmv ? fast_qmv(in, w, w.w.shape(0), 0.0f, mx::bfloat16) : linear(in, w);
+  };
   mx::array qs = dummy, ks = dummy, vs = dummy;
   int qoff = 0, roff = QW, goff = QW + NH * 16, koff = 0, voff = 0;
   if (ablate("proj")) {
@@ -2074,18 +2124,32 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     voff = koff + KVW;
     nsrc = 1;
   } else if (nsrc == 1) {
-    qs = ks = vs = linear(mx::reshape(qin, {1, W, D}), F.all);
+    qs = ks = vs = proj(mx::reshape(qin, {1, W, D}), F.all);
     koff = 2 * QW + NH * 16;
     voff = koff + KVW;
   } else {
-    qs = linear(mx::slice(qin, {0, 0, 0}, {1, W, D}), F.qrg);
-    ks = linear(mx::slice(qin, {1, 0, 0}, {2, W, D}), k_);
-    vs = linear(mx::slice(qin, {2, 0, 0}, {3, W, D}), v_);
+    static bool fused3 = !(std::getenv("INKSPEED_PROJ3") && std::string(std::getenv("INKSPEED_PROJ3")) == "0");
+    if (fused3) {  // one launch: q|r|gate rows read source 0, k rows source 1, v rows source 2
+      int kb = 2 * QW + NH * 16;
+      qs = ks = vs = fast_qmv(qin, F.all, F.all.w.shape(0), 0.0f, mx::bfloat16, kb, kb + KVW);
+      koff = kb;
+      voff = kb + KVW;
+    } else {
+      qs = proj(mx::slice(qin, {0, 0, 0}, {1, W, D}), F.qrg);
+      ks = proj(mx::slice(qin, {1, 0, 0}, {2, W, D}), k_);
+      vs = proj(mx::slice(qin, {2, 0, 0}, {3, W, D}), v_);
+    }
   }
 
   if (gputime::on()) {
+    bool separate = qs.id() != vs.id();
+    if (separate) {
+      qs = gputime::mark(qs, "2.proj");
+      ks = gputime::mark(mx::depends({ks}, {qs})[0], "2.proj");
+      vs = mx::depends({vs}, {ks})[0];
+    }
     vs = gputime::mark(vs, "2.proj");
-    if (nsrc == 1) qs = ks = vs;
+    if (!separate) qs = ks = vs;
   }
   kbench.run("proj." + kind, [&] {
     auto q = kbench.dep(qin);
@@ -2143,11 +2207,19 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
                std::nullopt, false, {})[0];
   };
   auto gated = gputime::mark(red_call(), "5.reduce");
+  if (gputime::on() && std::getenv("INKSPEED_GPUTIME_NOOP")) {  // a one-thread kernel: overhead
+    auto& nk = kernel_cache("noop", [] {
+      return mx::fast::metal_kernel("inkspeed_noop", {"a"}, {"o"}, "o[0] = a[0];");
+    });
+    auto n = gputime::mark(nk({gated}, {{1}}, {mx::bfloat16}, {1, 1, 1}, {1, 1, 1}, {},
+                              std::nullopt, false, {})[0], "0.noop");
+    gated = mx::depends({gated}, {n})[0];
+  }
   kbench.run("attn_reduce", red_call);
 
   // 6. output projection, 7. tail: attention conv + residual + MLP read (+ controller) + norm
   auto attn_out = ablate("oproj") ? mx::zeros({1, W, D}, mx::bfloat16) + mx::sum(gated) * 0
-                                   : linear(gated, out_);
+                                   : proj(gated, out_);
   attn_out = gputime::mark(attn_out, "6.oproj");
   kbench.run("out_proj", [&] { return linear(kbench.dep(gated), out_); });
   std::vector<mx::array> blocks = closed;
@@ -2185,8 +2257,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   } else if (emode == "wide") {
     auto& xin = tail_extra[2];
     auto& xrs = tail_extra[3];
-    auto& er = kernel_cache("exp_router2", [] { return make_exp_router(); });
-    auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {64 * 64, 1, 1}, {64, 1, 1}, {},
+    auto& er = kernel_cache("exp_router3", [] { return make_exp_router3(); });
+    auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {96 * 128, 1, 1}, {96, 1, 1}, {},
                  std::nullopt, false, {})[0];
     sc = gputime::mark(sc, "8.w.router");
     // gate/up: GU7 (panel layout) by default; INKSPEED_GU7_S=0 restores GU4
@@ -2229,8 +2301,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   } else if (emode == "shared") {
     auto& xin = tail_extra[2];
     auto& xrs = tail_extra[3];
-    auto& er = kernel_cache("exp_router2", [] { return make_exp_router(); });
-    auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {64 * 64, 1, 1}, {64, 1, 1}, {},
+    auto& er = kernel_cache("exp_router3", [] { return make_exp_router3(); });
+    auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {96 * 128, 1, 1}, {96, 1, 1}, {},
                  std::nullopt, false, {})[0];
     auto& ep = kernel_cache("exp_plan", [] { return make_exp_plan(); });
     auto plan = ep({sc, router_bias_}, {{W * 8}, {W * 8}, {1}, {W * 8}, {W * 8}, {W * 64}},
@@ -2258,8 +2330,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     // plan of distinct experts, gate/up products, SwiGLU + FP4 rounding, down products, combine.
     auto& xin = tail_extra[2];
     auto& xrs = tail_extra[3];
-    auto& er = kernel_cache("exp_router2", [] { return make_exp_router(); });
-    auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {64 * 64, 1, 1}, {64, 1, 1}, {},
+    auto& er = kernel_cache("exp_router3", [] { return make_exp_router3(); });
+    auto sc = er({fin, F.router}, {{W, 128}}, {mx::float32}, {96 * 128, 1, 1}, {96, 1, 1}, {},
                  std::nullopt, false, {})[0];
     sc = gputime::mark(sc, "8.e.router");
     auto& rp = kernel_cache("route_plan", [] { return make_route_plan(); });
@@ -2283,6 +2355,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     }();
     static PanelSpec dspec = [] {
       PanelSpec s{true};
+      // FP4-rounded activations are exact in half (<= 6 significant bits, 2^-10 .. 2688)
+      s.xh = !(std::getenv("INKSPEED_PANEL_XH") && std::string(std::getenv("INKSPEED_PANEL_XH")) == "0");
       if (auto* v = std::getenv("INKSPEED_PANEL_DN"))
         sscanf(v, "%d,%d,%d,%d", &s.S, &s.RPS, &s.R, &s.MC);
       return s;
@@ -2299,8 +2373,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     auto gu = gputime::mark(panel(gspec, xin, gate_up_), "8.e.gu");
     auto& act = kernel_cache("act2", [] { return make_act2(); });
     auto ac = act({gu, xrs, pl[0], gate_up_.outer}, {{W * 8, 1152}, {W * 8}},
-                  {mx::float32, mx::float32}, {384 * W * 8, 1, 1}, {384, 1, 1}, {}, std::nullopt,
-                  false, {});
+                  {dspec.xh ? mx::float16 : mx::float32, mx::float32}, {384 * W * 8, 1, 1},
+                  {384, 1, 1}, {}, std::nullopt, false, {});
     ac[0] = gputime::mark(ac[0], "8.e.act");
     auto dn = gputime::mark(panel(dspec, ac[0], down_), "8.e.dn");
     auto& comb = kernel_cache("combine", [] { return make_combine(); });
@@ -2311,10 +2385,10 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     // MLX's NVFP4 gathers for the products (faster than ours), fused glue around them
     auto& xin = tail_extra[2];
     auto& xrs = tail_extra[3];
-    auto& er = kernel_cache("exp_router2", [] { return make_exp_router(); });
+    auto& er = kernel_cache("exp_router3", [] { return make_exp_router3(); });
     auto sc = ablate("g_router") ? mx::random::uniform({W, 128}, mx::random::key(index_))
-                                 : er({fin, F.router}, {{W, 128}}, {mx::float32}, {64 * 64, 1, 1},
-                                      {64, 1, 1}, {}, std::nullopt, false, {})[0];
+                                 : er({fin, F.router}, {{W, 128}}, {mx::float32}, {96 * 128, 1, 1},
+                                      {96, 1, 1}, {}, std::nullopt, false, {})[0];
     auto& tk2 = kernel_cache("topk2", [] { return make_topk2(); });
     auto tk = tk2({sc, router_bias_}, {{W * 8}, {W * 8}, {W * 8}},
                   {mx::uint32, mx::uint32, mx::float32}, {256 * ((W + 7) / 8), 1, 1}, {256, 1, 1},
@@ -2338,9 +2412,9 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   } else {
   auto& xin = tail_extra[2];
     auto& xrs = tail_extra[3];
-    auto& er = kernel_cache("exp_router2", [] { return make_exp_router(); });
+    auto& er = kernel_cache("exp_router3", [] { return make_exp_router3(); });
     auto router_call = [&](const std::vector<mx::array>& in) {
-      return er(in, {{W, 128}}, {mx::float32}, {64 * 64, 1, 1}, {64, 1, 1}, {}, std::nullopt,
+      return er(in, {{W, 128}}, {mx::float32}, {96 * 128, 1, 1}, {96, 1, 1}, {}, std::nullopt,
                 false, {})[0];
     };
     auto sc = router_call({fin, F.router});
@@ -2506,20 +2580,33 @@ mx::array fast_final(const std::vector<mx::array>& closed, const mx::array& x,
   return mx::reshape(run_read(spec, in, W), {1, W, D});
 }
 
-// Output head for 1-8 rows: 4-bit affine unembed, each weight word decoded once for every row,
-// tanh soft cap fused. logits[0, r, v] = cap * tanh((sum_g s_g q.x + b_g sum x) / cap).
-mx::array fast_head(const mx::array& h, const Weight& w, int vocab, float cap) {
-  int W = h.shape(1), K = h.shape(2);
-  if (!w.affine() || w.bits != 4 || W > 8 || K % 256) throw std::runtime_error("fast_head shape");
-  auto x = mx::reshape(f32(mx::astype(h, w.dtype())), {W, K});
-  auto& k = kernel_cache("head4_" + std::to_string(W), [&] {
+// 4-bit affine product for 1-8 rows: out[r, v] = sum_g s_g q.x + b_g sum x, each weight word
+// decoded once for every row. cap > 0: tanh soft cap (the output head). Output float32 (head) or
+// bfloat16 (projections). One kernel per (rows, input type, cap, output type).
+mx::array fast_qmv(const mx::array& h, const Weight& w, int n_out, float cap, mx::Dtype out_t,
+                   int seg1, int seg2) {
+  int W = h.shape(-2), K = h.shape(-1);
+  if (!w.affine() || w.bits != 4 || W > 8 || K % 256) throw std::runtime_error("fast_qmv shape");
+  int NS = h.ndim() == 3 ? h.shape(0) : 1;
+  auto x = mx::reshape(h, {NS * W, K});
+  bool xf = x.dtype() == mx::float32, of = out_t == mx::float32;
+  static int QR = std::getenv("INKSPEED_QMV_R") ? std::atoi(std::getenv("INKSPEED_QMV_R")) : 4;
+  static int QS = std::getenv("INKSPEED_QMV_S") ? std::atoi(std::getenv("INKSPEED_QMV_S")) : 4;
+  int R = cap > 0 ? 4 : QR, S = cap > 0 ? 4 : QS;  // the head keeps its measured layout
+  std::string key = "qmv4_" + std::to_string(W) + (xf ? "f" : "b") + (of ? "f" : "b") +
+                    (cap > 0 ? "c" : "") + "_" + std::to_string(R) + "_" + std::to_string(S);
+  auto& k = kernel_cache(key, [&] {
     std::ostringstream src;
-    src << "const float CAP = " << flit(cap) << ";\nconstexpr int W = " << W << ";\n" << R"(
-  constexpr int R = 4, S = 4;
+    src << "const float CAP = " << flit(cap) << ";\nconstexpr int W = " << W << ";\n"
+        << "constexpr bool HAS_CAP = " << (cap > 0 ? "true" : "false") << ";\n"
+        << "typedef " << (of ? "float" : "bfloat16_t") << " ot;\n"
+        << "constexpr int R = " << R << ", S = " << S << ";\n" << R"(
   const int K = x_shape[1], CW = K / 8, G = sc_shape[1], GS = K / G;
-  const int V = vocab_n[0];
+  const int V = n_out[0];
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   int v0 = (threadgroup_position_in_grid.x * S + sg) * R;
+  // input source of these rows (segment bounds are multiples of a threadgroup's rows)
+  const device auto* xs = x + ((v0 >= n_out[1]) + (v0 >= n_out[2])) * W * K;
   float acc[W][R];
   for (int r = 0; r < W; ++r) for (int q = 0; q < R; ++q) acc[r][q] = 0;
   for (int b = 0; b < K / 256; ++b) {
@@ -2527,13 +2614,9 @@ mx::array fast_head(const mx::array& h, const Weight& w, int vocab, float cap) {
     float xv[W][8], xsum[W];
 #pragma unroll
     for (int r = 0; r < W; ++r) {
-      {
-        float4 a = *(const device float4*)(x + r * K + k0);
-        float4 c = *(const device float4*)(x + r * K + k0 + 4);
-        xv[r][0] = a.x; xv[r][1] = a.y; xv[r][2] = a.z; xv[r][3] = a.w;
-        xv[r][4] = c.x; xv[r][5] = c.y; xv[r][6] = c.z; xv[r][7] = c.w;
-        xsum[r] = ((a.x + a.y) + (a.z + a.w)) + ((c.x + c.y) + (c.z + c.w));
-      }
+      for (int i = 0; i < 8; ++i) xv[r][i] = float(xs[r * K + k0 + i]);
+      xsum[r] = ((xv[r][0] + xv[r][1]) + (xv[r][2] + xv[r][3])) +
+                ((xv[r][4] + xv[r][5]) + (xv[r][6] + xv[r][7]));
     }
 #pragma unroll
     for (int q = 0; q < R; ++q) {
@@ -2544,31 +2627,36 @@ mx::array fast_head(const mx::array& h, const Weight& w, int vocab, float cap) {
       for (int i = 0; i < 8; ++i) wv[i] = float((word >> (4 * i)) & 15u);
 #pragma unroll
       for (int r = 0; r < W; ++r) {
-        {
-          float d = (xv[r][0] * wv[0] + xv[r][1] * wv[1] + xv[r][2] * wv[2] + xv[r][3] * wv[3]) +
-                    (xv[r][4] * wv[4] + xv[r][5] * wv[5] + xv[r][6] * wv[6] + xv[r][7] * wv[7]);
-          acc[r][q] += s * d + bi * xsum[r];
-        }
+        float d = (xv[r][0] * wv[0] + xv[r][1] * wv[1] + xv[r][2] * wv[2] + xv[r][3] * wv[3]) +
+                  (xv[r][4] * wv[4] + xv[r][5] * wv[5] + xv[r][6] * wv[6] + xv[r][7] * wv[7]);
+        acc[r][q] += s * d + bi * xsum[r];
       }
     }
   }
 #pragma unroll
   for (int r = 0; r < W; ++r) {
-    {
-      for (int q = 0; q < R; ++q) {
-        float t = simd_sum(acc[r][q]);
-        if (lane == uint(q) && v0 + q < V) out[r * V + v0 + q] = CAP * tanh(t / CAP);
-      }
+    for (int q = 0; q < R; ++q) {
+      float t = simd_sum(acc[r][q]);
+      if (HAS_CAP) t = CAP * tanh(t / CAP);
+      if (lane == uint(q) && v0 + q < V) out[r * V + v0 + q] = ot(t);
     }
   }
 )";
-    return mx::fast::metal_kernel("inkspeed_head4_" + std::to_string(W), {"x", "wq", "sc", "bs", "vocab_n"}, {"out"},
+    return mx::fast::metal_kernel("inkspeed_" + key, {"x", "wq", "sc", "bs", "n_out"}, {"out"},
                                   src.str());
   });
-  int per_tg = 16;
-  int tgs = (vocab + per_tg - 1) / per_tg;
-  return k({x, w.w, *w.scales, *w.biases, mx::array({vocab})}, {{1, W, vocab}}, {mx::float32},
-           {tgs * 128, 1, 1}, {128, 1, 1}, {}, std::nullopt, false, {})[0];
+  int tgs = (n_out + R * S - 1) / (R * S);
+  mx::Shape shape{1, W, n_out};
+  if (h.ndim() == 2) shape = {W, n_out};
+  if (seg1 % (R * S) || seg2 % (R * S)) throw std::runtime_error("fast_qmv segments must align to threadgroups");
+  return k({x, w.w, *w.scales, *w.biases, mx::array({n_out, seg1, seg2})}, {shape}, {out_t},
+           {tgs * 32 * S, 1, 1}, {32 * S, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Output head for 1-8 rows: logits = cap * tanh(unembed(x) / cap), float32.
+mx::array fast_head(const mx::array& h, const Weight& w, int vocab, float cap) {
+  return fast_qmv(mx::astype(mx::astype(h, w.dtype()), mx::float32), w, vocab, cap, mx::float32,
+                  1 << 30, 1 << 30);
 }
 
 }  // namespace inkling
