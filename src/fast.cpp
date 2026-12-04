@@ -15,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "dispatch.h"
 #include "gputime.h"
 #include "kernels.h"
 #include "model.h"
@@ -118,7 +119,7 @@ inline float fp4_lane(float x, float peak, uint lane) {
 }
 )";
 
-using Kernel = mx::fast::CustomKernelFunction;
+using Kernel = inkling::Kernel;
 
 Kernel& kernel_cache(const std::string& key, const std::function<Kernel()>& make) {
   static std::map<std::string, Kernel> cache;

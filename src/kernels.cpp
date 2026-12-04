@@ -1,4 +1,5 @@
 #include "kernels.h"
+#include "dispatch.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -53,7 +54,7 @@ mx::array relative_bias(const mx::array& profiles, const mx::array& sink, int ke
       extent = profiles.shape(3);
   mx::Shape shape{batch, heads, rows, keys + 1};
   if (use_metal("bias")) {
-    static auto kernel = mx::fast::metal_kernel("inkspeed_relative_bias",
+    static Kernel kernel = mx::fast::metal_kernel("inkspeed_relative_bias",
                                                 {"profiles", "sink", "geometry"}, {"bias"},
                                                 kBiasSource);
     auto geometry = mx::array({keys, first, window});
@@ -148,7 +149,7 @@ std::pair<mx::array, mx::array> expert_inputs(const mx::array& x) {
   auto peaks = mx::astype(mx::max(mx::abs(x), -1, /*keepdims=*/true), mx::float32);
   auto outer = mx::divide(peaks, mx::array(1536.0f));
   if (use_metal("expert_inputs")) {
-    static auto kernel = mx::fast::metal_kernel("inkspeed_expert_inputs", {"input", "peaks"},
+    static Kernel kernel = mx::fast::metal_kernel("inkspeed_expert_inputs", {"input", "peaks"},
                                                 {"values"}, kExpertInputsSource,
                                                 kExpertInputsHeader);
     int n = static_cast<int>(x.size());

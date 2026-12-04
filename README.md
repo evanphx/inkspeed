@@ -41,6 +41,7 @@ Environment knobs:
 | `INKSPEED_PANEL_GU=S,RPS,R,MC` / `_DN` | panel-product threadgroup layout (default 4,2,2,4) |
 | `INKSPEED_HEAD_MIN=n` | fused output head from n rows up (default 1; 9 = always MLX's) |
 | `INKSPEED_GPUTIME=1` | **GPU time per stage** from command-buffer timestamps (`profile`, `speculate`; see findings) |
+| `INKSPEED_DISPATCH=mlx` | launch our kernels through `mx::fast::metal_kernel` instead of `src/dispatch.cpp` |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
@@ -146,8 +147,8 @@ bit for bit, including its 16-lane butterfly sum.
 | inkspeed `generate`, reference path (exact) | 30 | 30 |
 | **inkspeed `generate`, fused (default)** | **78** | **78** |
 | inkspeed `speculate -d 3`, reference path | 52 | 40 |
-| **inkspeed `speculate -d 3`, fused (default)** | **121** | **90** |
-| inkspeed `speculate -d 4`, fused | 126 | 86 |
+| **inkspeed `speculate -d 3`, fused (default)** | **125** | **93** |
+| inkspeed `speculate -d 4`, fused | 127 | 87 |
 
 Speculation results depend a little on the exact numerics: a kernel change that moves a near
 tie changes the text, and with it tokens per round. Compare runs on the same build.
@@ -244,13 +245,21 @@ Tried and dropped (measured, no gain):
   for these sizes. Ours only wins where it replaces three launches with one.
 - **Register prefetch of the down weights** (36 registers): occupancy loss made it slower.
 
+### Light dispatch (`src/dispatch.cpp`)
+
+`mx::fast::metal_kernel` regenerates the kernel's whole source (our ~10 KB header included)
+on every call and hashes it again at encode time to find the compiled library. `Kernel` wraps
+that function. For each new input/output signature it compiles once through MLX (running the
+kernel on zero inputs). It then keeps the pipeline, and every call makes a small primitive
+that only binds buffers and dispatches. The verify graph build went from 1.89 to 1.01 ms a
+round. Outputs are bit-identical. Speculation gained 3-4% (code d3 121 -> 125, prose 90 -> 93);
+`generate` is GPU-bound and did not change.
+
 ## What to try next
 
-- **A lighter dispatch path than `mx::fast::metal_kernel`.** Each call copies the kernel
-  source and hashes it at encode time, ~1-2 µs to build plus ~3 µs to encode per node. That
-  is the ~1 ms a round the GPU waits for the CPU, and it is what made prebuilding rounds
-  CPU-bound. Options: our own `Primitive` holding a compiled pipeline (MLX's device API), or
-  MTPLX's route, recording a step's launches and replaying them.
+- **Launch replay** (MTPLX's route): record a step's launches once and replay them, skipping
+  MLX graph build and teardown. Light dispatch took the kernel-source cost out; what is left
+  is MLX's own per-node cost.
 - **Drafter vocabulary passes** (~1.2 ms a round): fuse the Markov bias product with its
   argmax, and score the base head and the bias in one kernel per guess.
 - **Expert down** (~440 GB/s against gate/up's ~570) and the glue around the experts:
