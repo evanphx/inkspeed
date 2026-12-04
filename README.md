@@ -42,6 +42,8 @@ Environment knobs:
 | `INKSPEED_HEAD_MIN=n` | fused output head from n rows up (default 1; 9 = always MLX's) |
 | `INKSPEED_GPUTIME=1` | **GPU time per stage** from command-buffer timestamps (`profile`, `speculate`; see findings) |
 | `INKSPEED_DISPATCH=mlx` | launch our kernels through `mx::fast::metal_kernel` instead of `src/dispatch.cpp` |
+| `INKSPEED_PIPELINE=0` | `speculate`: one round at a time instead of queueing the next draft behind each verify |
+| `INKSPEED_GPUTIME=peek` | GPU busy time and idle gaps per step, from every command buffer (no extra splits) |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
@@ -147,8 +149,8 @@ bit for bit, including its 16-lane butterfly sum.
 | inkspeed `generate`, reference path (exact) | 30 | 30 |
 | **inkspeed `generate`, fused (default)** | **78** | **78** |
 | inkspeed `speculate -d 3`, reference path | 52 | 40 |
-| **inkspeed `speculate -d 3`, fused (default)** | **125** | **93** |
-| inkspeed `speculate -d 4`, fused | 127 | 87 |
+| **inkspeed `speculate -d 3`, fused (default)** | **131** | **97** |
+| inkspeed `speculate -d 4`, fused | 133 | 91 |
 
 Speculation results depend a little on the exact numerics: a kernel change that moves a near
 tie changes the text, and with it tokens per round. Compare runs on the same build.
@@ -271,11 +273,34 @@ The old "~590 GB/s ceiling" (finding 9) was really a limit of the layout.
   simdgroup re-reads all 8 input rows (up to 74 KB) to use 4 output rows of weights (4.6 KB),
   and float32 or 16-byte-load variants were slower still. It needs a simdgroup-matrix kernel.
 
+### Pipelined rounds
+
+`INKSPEED_GPUTIME=peek` wraps the Metal queue's buffer creation, so it sees every command
+buffer MLX makes without splitting any. It showed 1.3 ms of GPU idle in a 24 ms round, in two
+places:
+- **~800 µs after each verify.** The CPU wakes (~130-170 µs after the GPU ends; MLX's event
+  wait, and polling `is_available` only saves ~35 µs). It then builds commit + observe + draft
+  (483 nodes, ~0.9 ms to encode) before the GPU has work again.
+- **0-700 µs before each verify.** Its graph wasn't built yet when the drafter finished.
+
+Neither depends on graph size alone. The next draft simply needs the accepted count. So the
+round now computes that count on the GPU (`cumprod` of guess == target) and queues the next
+draft right behind the verify. The drafter observes every verify row. Its attention masks the
+rows past the accepted count, RoPE takes the offset as a GPU array, and the CPU trims the
+extra rows (`settle`) once it has read the result. The CPU then builds the next verify while
+the GPU runs that draft. Idle went 1.28 -> 0.41 ms a round. Text and rounds are unchanged, and
+`speculate -d 3` went ~125 -> ~131 code, ~94 -> ~97 prose. Sampling (`-t > 0`) keeps the old
+loop.
+
+Also measured, no gain: polling instead of MLX's blocking wait (+0.4%, burns a core), starting
+commit + observe early with their own `async_eval`, and 25-200 ops per command buffer (100
+stays).
+
 ## What to try next
 
-- **Launch replay** (MTPLX's route): record a step's launches once and replay them, skipping
-  MLX graph build and teardown. Light dispatch took the kernel-source cost out; what is left
-  is MLX's own per-node cost.
+- **Launch replay** (MTPLX's route): record a step's launches once and replay them. With
+  pipelined rounds the CPU work is mostly hidden behind the GPU, and ~0.4 ms of idle is left a
+  round, so this matters less now than it did.
 - **An 8-row quantized product on the simdgroup matrix units**, for the drafter blocks with
   8-bit weights (~1.0 -> ~0.4 ms a round) and maybe the output head (4-bit, ~390 GB/s now).
 - **Drafter vocabulary passes** (~1.2 ms a round): fuse the Markov bias product with its

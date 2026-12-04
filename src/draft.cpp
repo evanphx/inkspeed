@@ -146,22 +146,69 @@ void Drafter::observe(const std::vector<mx::array>& captures, DraftCache& cache)
   cache.markov_ctx = mix(last, -1, markov_.at("dflare_norm.weight"));
 }
 
+void Drafter::observe_pending(const std::vector<mx::array>& captures, DraftCache& cache,
+                              const mx::array& kept) const {
+  int W = captures[0].shape(1);
+  cache.len_before.clear();
+  for (size_t row = 0; row < blocks_.size(); ++row) {
+    auto& b = blocks_[row];
+    auto& entry = cache.blocks[row];
+    auto features = mix(captures, (int)row, b["dflare_norm.weight"]);
+    auto keys = mx::fast::rms_norm(heads(b, features, "k_ctx"), b["self_attn.k_norm_ctx.weight"], eps_);
+    keys = rotate(keys, entry.offset);
+    cache.len_before.push_back(entry.len);
+    entry.append(keys, heads(b, features, "v_ctx"));
+  }
+  cache.pending = W;
+  cache.kept = kept;
+  auto idx = mx::reshape(mx::subtract(kept, mx::array(1, mx::int32)), {1});
+  std::vector<mx::array> last;
+  for (auto& h : captures) last.push_back(mx::take(h, idx, 1));
+  cache.markov_ctx = mix(last, -1, markov_.at("dflare_norm.weight"));
+}
+
+void Drafter::settle(DraftCache& cache, int kept) const {
+  for (auto& entry : cache.blocks) entry.trim(cache.pending - kept);
+  cache.pending = 0;
+  cache.kept.reset();
+}
+
 std::pair<mx::array, mx::array> Drafter::block_forward(const Block& b, const mx::array& hidden,
                                                        const std::optional<mx::array>& residual,
-                                                       KVState& entry) const {
+                                                       KVState& entry, const DraftCache& cache,
+                                                       size_t row) const {
   auto dtype = hidden.dtype();
   auto summed = residual ? mx::add(f32(hidden), f32(*residual)) : hidden;
   // attend: block rows see the committed context (last window rows) plus each other, unmasked
   auto x = mx::astype(mx::fast::rms_norm(summed, b["input_layernorm.weight"], eps_), dtype);
   // committed context: the last `window` rows (sliding) or every row (global) of the buffer
+  bool pend = cache.pending > 0;
   int from = entry.sliding ? std::max(0, entry.len - window_) : 0;
+  std::optional<mx::array> mask, pos;
+  if (pend) {
+    // rows [lb, len) are this round's verify rows; only [lb, lb + kept) count, and a sliding
+    // block reads the last `window` of the counted ones
+    int lb = cache.len_before[row];
+    from = entry.sliding ? std::max(0, lb + 1 - window_) : 0;
+    auto hi = mx::add(mx::array(lb, mx::int32), *cache.kept);
+    auto id = mx::arange(from, entry.len + x.shape(1), mx::int32);
+    auto own = mx::greater_equal(id, mx::array(entry.len, mx::int32));  // the block's own rows
+    auto valid = mx::less(id, hi);
+    if (entry.sliding)
+      valid = mx::logical_and(valid, mx::greater_equal(id, mx::subtract(hi, mx::array(window_, mx::int32))));
+    mask = mx::reshape(mx::logical_or(own, valid), {1, 1, 1, -1});
+    pos = mx::add(mx::array(entry.offset - cache.pending, mx::int32), *cache.kept);
+  }
   auto key = mx::slice(*entry.k, {0, 0, from, 0}, {1, entry.k->shape(1), entry.len, head_dim_});
   auto value = mx::slice(*entry.v, {0, 0, from, 0}, {1, entry.v->shape(1), entry.len, head_dim_});
-  auto q = rotate(mx::fast::rms_norm(heads(b, x, "q"), b["self_attn.q_norm.weight"], eps_), entry.offset);
-  auto k = rotate(mx::fast::rms_norm(heads(b, x, "k"), b["self_attn.k_norm.weight"], eps_), entry.offset);
+  auto rot = [&](const mx::array& t) {
+    return pend ? mx::fast::rope(t, head_dim_, false, rope_theta_, 1.0f, *pos) : rotate(t, entry.offset);
+  };
+  auto q = rot(mx::fast::rms_norm(heads(b, x, "q"), b["self_attn.q_norm.weight"], eps_));
+  auto k = rot(mx::fast::rms_norm(heads(b, x, "k"), b["self_attn.k_norm.weight"], eps_));
   auto out = mx::fast::scaled_dot_product_attention(
       q, mx::concatenate({key, k}, 2), mx::concatenate({value, heads(b, x, "v")}, 2),
-      std::pow(static_cast<float>(head_dim_), -0.5f));
+      std::pow(static_cast<float>(head_dim_), -0.5f), pend ? "array" : "", mask);
   auto attn = lin(mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {x.shape(0), x.shape(1), -1}),
                   b["self_attn.o_proj.weight"]);
   summed = mx::add(f32(mx::astype(summed, dtype)), f32(attn));
@@ -182,7 +229,7 @@ mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count
   auto h = mx::concatenate({embed, masks}, 1);
   std::optional<mx::array> residual;
   for (size_t i = 0; i < blocks_.size(); ++i) {
-    auto [nh, nr] = block_forward(blocks_[i], h, residual, cache.blocks[i]);
+    auto [nh, nr] = block_forward(blocks_[i], h, residual, cache.blocks[i], cache, i);
     h = nh;
     residual = nr;
   }

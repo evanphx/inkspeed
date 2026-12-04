@@ -33,7 +33,7 @@ add_library(inkling STATIC
   src/dispatch.cpp
 )
 target_include_directories(inkling PUBLIC src ${MLX_PY_DIR}/include/metal_cpp)
-target_link_libraries(inkling PUBLIC mlx nlohmann_json::nlohmann_json icucore)
+target_link_libraries(inkling PUBLIC mlx nlohmann_json::nlohmann_json icucore "-framework QuartzCore")
 target_compile_options(inkling PUBLIC -Wall -Wno-sign-compare)
 set_target_properties(inkling PROPERTIES BUILD_RPATH "${MLX_PY_DIR}/lib")
 

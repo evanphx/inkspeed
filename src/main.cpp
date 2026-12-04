@@ -246,6 +246,49 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
     if (phases && rounds >= 5) ph[i] += secs(pclk, n);
     pclk = n;
   };
+  // Pipelined greedy rounds: the accepted count is computed on the GPU, so the next round's
+  // draft is queued right behind the verify, before the CPU has read anything. The CPU then
+  // builds the next verify while the GPU runs that draft. INKSPEED_PIPELINE=0: one at a time.
+  static bool pipelined = temp <= 0 && !(std::getenv("INKSPEED_PIPELINE") &&
+                                         std::string(std::getenv("INKSPEED_PIPELINE")) == "0");
+  if (pipelined) {
+    auto guesses = drafter.propose(anchor, dcache, depth);
+    mx::async_eval(guesses);
+    while (!done) {
+      auto block = mx::reshape(mx::concatenate({anchor, guesses}, 0), {1, depth + 1});
+      auto v = m.forward(block, cache, /*capture=*/true, /*tape=*/true);
+      auto logits = mx::squeeze(m.head(v.hidden), 0);
+      auto target = mx::astype(mx::argmax(logits, -1), mx::int32);  // [depth + 1]
+      auto match = mx::astype(mx::equal(guesses, mx::slice(target, {0}, {depth})), mx::int32);
+      auto keep_g = mx::sum(mx::cumprod(match, 0));                  // accepted guesses
+      auto kept_g = mx::add(keep_g, mx::array(1, mx::int32));
+      auto next_anchor = mx::reshape(mx::take(target, keep_g), {1});
+      mx::async_eval(target, keep_g);  // the verify goes to the GPU now
+      drafter.observe_pending(v.captures, dcache, kept_g);
+      auto next_guesses = drafter.propose(next_anchor, dcache, depth);
+      mx::async_eval(next_guesses);  // queued behind it
+      mx::eval(guesses, target);
+      auto gp = guesses.data<int>();
+      auto tp = target.data<int>();
+      int keep = 0;
+      while (keep < depth && gp[keep] == tp[keep]) ++keep;
+      std::vector<int> g(gp, gp + depth);
+      int correction = tp[keep];
+      if (inkling::gputime::on()) {
+        if (rounds == 5) inkling::gputime::reset();
+        inkling::gputime::step_done();
+      }
+      ++rounds;
+      drafted += depth;
+      accepted += keep;
+      for (int i = 0; i < keep && !done; ++i) emit(g[i]);
+      if (!done) emit(correction);
+      m.commit(cache, 1 + keep, depth + 1);
+      drafter.settle(dcache, 1 + keep);
+      anchor = next_anchor;
+      guesses = next_guesses;
+    }
+  }
   while (!done) {
     lap(5);  // [5] emit + commit + observe graph (CPU)
     auto r0 = clk::now();
