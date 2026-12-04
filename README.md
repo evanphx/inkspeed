@@ -38,7 +38,7 @@ Environment knobs:
 |---|---|
 | `INKSPEED_FAST=0` | use the bit-exact reference path for decode/verify too (default: fused path) |
 | `INKSPEED_EXPERTS=wide\|panel\|mlx\|shared` | force an expert implementation (default: wide for 1 row, panel for 2-8) |
-| `INKSPEED_PANEL_GU=S,RPS,R,MC` / `_DN` | panel-product threadgroup layout (default 4,2,2,4) |
+| `INKSPEED_PANEL_GU=S,RPS,R,MC` / `_DN` | panel-product threadgroup layout (default 4,4,4,2) |
 | `INKSPEED_HEAD_MIN=n` | fused output head from n rows up (default 1; 9 = always MLX's) |
 | `INKSPEED_GPUTIME=1` | **GPU time per stage** from command-buffer timestamps (`profile`, `speculate`; see findings) |
 | `INKSPEED_DISPATCH=mlx` | launch our kernels through `mx::fast::metal_kernel` instead of `src/dispatch.cpp` |
@@ -254,6 +254,15 @@ kernel on zero inputs). It then keeps the pipeline, and every call makes a small
 that only binds buffers and dispatches. The verify graph build went from 1.89 to 1.01 ms a
 round. Outputs are bit-identical. Speculation gained 3-4% (code d3 121 -> 125, prose 90 -> 93);
 `generate` is GPU-bound and did not change.
+
+### Panel layout re-sweep
+
+The panel products' layout was last tuned before the half activations and the other kernel
+changes. A new sweep picked 4 simdgroups x 4 rows, all 4 in one step, 2 routed rows a pass
+(was 4,2,2,4) for both gate/up and down. At 4 rows, down went 72 -> 60 µs (446 -> 528 GB/s),
+gate/up 115 -> 105 µs (553 -> 605 GB/s), and the verify step 20.9 -> 19.9 ms. It is faster
+at 2, 3 and 5 rows too. In interleaved runs `speculate -d 3` on code went ~120 -> ~125.
+The old "~590 GB/s ceiling" (finding 9) was really a limit of the layout.
 
 ## What to try next
 

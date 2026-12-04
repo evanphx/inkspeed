@@ -1618,7 +1618,7 @@ Kernel make_route_plan() {
 // member pair; the last block is half: lanes 0-15).
 struct PanelSpec {
   bool down;
-  int S = 4, RPS = 2, R = 2, MC = 4;
+  int S = 4, RPS = 4, R = 4, MC = 2;
   bool xh = false;  // activations stored as half (exact for FP4-rounded values)
   std::string key() const {
     return "panel" + std::string(down ? "dn" : "gu") + std::to_string(S) + "_" +
@@ -2351,7 +2351,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
                {32 * ps.S, 1, 1}, {}, std::nullopt, false, {})[0];
     };
     // INKSPEED_PANEL_GU / _DN = "S,RPS,R,MC": threadgroup layout (simdgroups, rows a simdgroup,
-    // rows a step, members a pass). The default (4,2,2,4) was fastest in a sweep on M3 Ultra.
+    // rows a step, members a pass). The default (4,4,4,2) was fastest for both in a re-sweep on
+    // M3 Ultra at 2-5 rows (4,2,2,4 before: 4 rows down 72 -> 60 us, gate/up 115 -> 105 us).
     static PanelSpec gspec = [] {
       PanelSpec s{false};
       if (auto* v = std::getenv("INKSPEED_PANEL_GU"))
