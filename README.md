@@ -44,6 +44,8 @@ Environment knobs:
 | `INKSPEED_DISPATCH=mlx` | launch our kernels through `mx::fast::metal_kernel` instead of `src/dispatch.cpp` |
 | `INKSPEED_PIPELINE=0` | `speculate`: one round at a time instead of queueing the next draft behind each verify |
 | `INKSPEED_GPUTIME=peek` | GPU busy time and idle gaps per step, from every command buffer (no extra splits) |
+| `INKSPEED_FOLD_BITS=8\|4\|16` | drafter's folded Markov table: 8-bit (default), 4-bit or bf16 |
+| `INKSPEED_TREESTATS=1` | `speculate`: rank of the target's token in the drafter's scores at the first rejection |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
@@ -296,6 +298,20 @@ Also measured, no gain: polling instead of MLX's blocking wait (+0.4%, burns a c
 commit + observe early with their own `async_eval`, and 25-200 ops per command buffer (100
 stays).
 
+### Drafter Markov table, and whether tree checking would pay
+
+- **8-bit folded Markov table** (default). The Markov pass reads the `[vocab, 256]` table once
+  per guess (103 MB in bf16). At 8 bits it takes 734 -> 580 µs a round, with the same rounds and
+  acceptance. 4-bit reaches 530 µs (466 µs through `fast_qmv`) but costs ~1% tokens a round.
+  What remains is the chain of small per-guess ops, not the table.
+- **Tree checking measured, not built** (`INKSPEED_TREESTATS`). At the first rejected position,
+  the target's token was the drafter's 2nd choice in 18% (code) and 19% (prose) of depth-3
+  rounds. But a tree has to choose its branch in advance. One extra row as an alternative at
+  position 0 gains a token in only ~6% (code) / ~9% (prose) of rounds (+2-4% tokens a round).
+  A verify row costs ~+2.5-3 ms a round (+10-12%; each row brings ~5 more experts), and the
+  short convolutions would need per-branch state. It loses. Prose's misses are mostly beyond
+  the top 8 (33-37% of rounds), where only a better drafter helps.
+
 ## What to try next
 
 - **Launch replay** (MTPLX's route): record a step's launches once and replay them. With
@@ -303,6 +319,9 @@ stays).
   round, so this matters less now than it did.
 - **An 8-row quantized product on the simdgroup matrix units**, for the drafter blocks with
   8-bit weights (~1.0 -> ~0.4 ms a round) and maybe the output head (4-bit, ~390 GB/s now).
+- **Drafter per-guess chain**: the Markov pass is ~15 small dependent ops per guess (gather,
+  small product, gates, the vocabulary product, add, argmax); one kernel per guess would cut most
+  of ~0.5 ms.
 - **Drafter vocabulary passes** (~1.2 ms a round): fuse the Markov bias product with its
   argmax, and score the base head and the bias in one kernel per guess.
 - **Expert down** (~440 GB/s against gate/up's ~570) and the glue around the experts:

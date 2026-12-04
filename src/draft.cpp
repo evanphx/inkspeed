@@ -3,9 +3,11 @@
 #include "gputime.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace inkling {
+
 
 static mx::array f32(const mx::array& a) { return mx::astype(a, mx::float32); }
 static mx::array lin(const mx::array& x, const mx::array& w) { return mx::matmul(x, mx::transpose(w)); }
@@ -87,6 +89,21 @@ void Drafter::build_fold() {
   }
   folded_ = mx::concatenate(tiles, 0);
   mx::eval(folded_);
+  // The Markov pass reads this table once per guess (~103 MB bf16). Drafts only steer
+  // acceptance (the target checks every guess), so it may be stored with fewer bits.
+  int V = folded_.shape(0), r = rank_;
+  static int bits = std::getenv("INKSPEED_FOLD_BITS") ? std::atoi(std::getenv("INKSPEED_FOLD_BITS")) : 8;
+  auto mat = mx::slice(folded_, {0, 0}, {V, r});
+  fold_b_ = mx::reshape(mx::slice(folded_, {0, r}, {V, r + 1}), {V});
+  if (bits == 4 || bits == 8) {
+    auto q = mx::quantize(mat, 64, bits);
+    fold_q_.w = q[0], fold_q_.scales = q[1], fold_q_.biases = q[2];
+    fold_q_.bits = bits, fold_q_.group_size = 64;
+    mx::eval(fold_q_.w, *fold_q_.scales, *fold_q_.biases, fold_b_);
+  } else {
+    fold_q_.w = mx::contiguous(mat);
+    mx::eval(fold_q_.w, fold_b_);
+  }
 }
 
 DraftCache Drafter::make_cache() const {
@@ -220,7 +237,8 @@ std::pair<mx::array, mx::array> Drafter::block_forward(const Block& b, const mx:
   return {mlp, mx::astype(summed, dtype)};
 }
 
-mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count) const {
+mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count,
+                           std::vector<mx::array>* scores_out) const {
   if (count < 1 || count >= width_) throw std::runtime_error("draft count exceeds trained block");
   auto embed = target_.embed(mx::reshape(anchor, {1, 1}));
   auto dtype = embed.dtype();
@@ -245,9 +263,6 @@ mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count
   auto conditioned = mx::add(lin(f32(inputs), mx::slice(weights, {0, 2 * r}, weights.shape())),
                              f32(markov_.at("rnn_proj.bias")));
   auto w_state = mx::slice(weights, {0, 0}, {weights.shape(0), 2 * r});
-  int V = folded_.shape(0);
-  auto fold_bias = mx::reshape(mx::slice(folded_, {0, r}, {V, r + 1}), {V});
-  auto fold_mat = mx::slice(folded_, {0, 0}, {V, r});
   auto state = mx::zeros({1, r}, dtype);
   auto prev = mx::reshape(anchor, {1});
   std::vector<mx::array> guesses;
@@ -261,10 +276,12 @@ mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count
                     mx::multiply(mx::subtract(mx::array(1.0f, dtype), gate),
                                  mx::astype(mx::tanh(f32(parts[1])), dtype)));
     auto signal = mx::astype(mx::tanh(f32(parts[2])), dtype);
-    auto bias = mx::addmm(fold_bias, signal, mx::transpose(fold_mat));
+    auto bias = fold_q_.affine() ? mx::add(linear(signal, fold_q_), fold_b_)
+                                 : mx::addmm(fold_b_, signal, mx::transpose(fold_q_.w));
     auto scores = mx::add(mx::reshape(mx::slice(base, {0, i, 0}, {1, i + 1, base.shape(2)}),
                                       {1, base.shape(2)}),
                           bias);
+    if (scores_out) scores_out->push_back(scores);
     prev = mx::astype(mx::argmax(scores, -1), mx::int32);
     guesses.push_back(prev);
   }

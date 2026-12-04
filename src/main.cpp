@@ -251,8 +251,14 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
   // builds the next verify while the GPU runs that draft. INKSPEED_PIPELINE=0: one at a time.
   static bool pipelined = temp <= 0 && !(std::getenv("INKSPEED_PIPELINE") &&
                                          std::string(std::getenv("INKSPEED_PIPELINE")) == "0");
+  // INKSPEED_TREESTATS=1: where the target's token ranked in the drafter's scores at the first
+  // rejected position (would a second candidate there have been accepted?)
+  static bool treestats = std::getenv("INKSPEED_TREESTATS") != nullptr;
+  std::vector<mx::array> sc, next_sc;
+  long rank_hist[5] = {0, 0, 0, 0, 0};  // rank 2, 3, 4-8, 9+, no rejection
+  long rej_at[8] = {0};
   if (pipelined) {
-    auto guesses = drafter.propose(anchor, dcache, depth);
+    auto guesses = drafter.propose(anchor, dcache, depth, treestats ? &sc : nullptr);
     mx::async_eval(guesses);
     while (!done) {
       auto block = mx::reshape(mx::concatenate({anchor, guesses}, 0), {1, depth + 1});
@@ -265,7 +271,8 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
       auto next_anchor = mx::reshape(mx::take(target, keep_g), {1});
       mx::async_eval(target, keep_g);  // the verify goes to the GPU now
       drafter.observe_pending(v.captures, dcache, kept_g);
-      auto next_guesses = drafter.propose(next_anchor, dcache, depth);
+      next_sc.clear();
+      auto next_guesses = drafter.propose(next_anchor, dcache, depth, treestats ? &next_sc : nullptr);
       mx::async_eval(next_guesses);  // queued behind it
       mx::eval(guesses, target);
       auto gp = guesses.data<int>();
@@ -274,6 +281,17 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
       while (keep < depth && gp[keep] == tp[keep]) ++keep;
       std::vector<int> g(gp, gp + depth);
       int correction = tp[keep];
+      if (treestats) {
+        if (keep == depth) {
+          rank_hist[4]++;
+        } else {
+          rej_at[keep]++;
+          auto row = mx::reshape(sc[keep], {-1});
+          int rank = 1 + mx::sum(mx::greater(row, mx::take(row, mx::array(correction)))).item<int>();
+          rank_hist[rank == 2 ? 0 : rank == 3 ? 1 : rank <= 8 ? 2 : 3]++;
+        }
+        sc = next_sc;
+      }
       if (inkling::gputime::on()) {
         if (rounds == 5) inkling::gputime::reset();
         inkling::gputime::step_done();
@@ -288,6 +306,15 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
       anchor = next_anchor;
       guesses = next_guesses;
     }
+  }
+  if (treestats) {
+    long n = rounds;
+    fprintf(stderr, "\n[treestats] %ld rounds: all accepted %.0f%% | first rejection at",
+            n, 100.0 * rank_hist[4] / n);
+    for (int i = 0; i < depth; ++i) fprintf(stderr, " %d: %.0f%%", i, 100.0 * rej_at[i] / n);
+    fprintf(stderr, "\n  target's rank there: 2nd %.0f%% | 3rd %.0f%% | 4-8 %.0f%% | worse %.0f%% (of rounds)\n",
+            100.0 * rank_hist[0] / n, 100.0 * rank_hist[1] / n, 100.0 * rank_hist[2] / n,
+            100.0 * rank_hist[3] / n);
   }
   while (!done) {
     lap(5);  // [5] emit + commit + observe graph (CPU)

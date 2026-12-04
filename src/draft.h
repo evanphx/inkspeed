@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "model.h"
+#include "weights.h"
 
 namespace inkling {
 
@@ -25,7 +26,9 @@ class Drafter {
   // Feed committed target captures (one [1, T, D] per capture visit).
   void observe(const std::vector<mx::array>& captures, DraftCache& cache) const;
   // Up to block_size-1 greedy guesses following `anchor` ([count] int32, lazy).
-  mx::array propose(const mx::array& anchor, DraftCache& cache, int count) const;
+  // scores_out: each guess's full-vocabulary scores [1, V] (diagnostics)
+  mx::array propose(const mx::array& anchor, DraftCache& cache, int count,
+                    std::vector<mx::array>* scores_out = nullptr) const;
   // Pipelined: observe all verify rows now, with the accepted row count `kept` still on the GPU
   // (propose then masks the rest), and drop the extra rows once the CPU knows it (settle).
   void observe_pending(const std::vector<mx::array>& captures, DraftCache& cache,
@@ -53,6 +56,9 @@ class Drafter {
   std::unordered_map<std::string, mx::array> markov_;
   mx::array blend_ = mx::array(0.0f), mask_ = mx::array(0.0f), output_norm_ = mx::array(0.0f);
   mx::array folded_ = mx::array(0.0f);  // [vocab, rank + 1]: unembed @ [hidden_out | bias]
+  // its [vocab, rank] part quantized (INKSPEED_FOLD_BITS=8 default, 4, or 16 = bf16) and bias
+  Weight fold_q_;
+  mx::array fold_b_ = mx::array(0.0f);
   int width_ = 8, rank_ = 256, head_dim_ = 128, window_ = 1024;
   float eps_ = 1e-6f, rope_theta_ = 1e6f;
 };
