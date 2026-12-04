@@ -49,7 +49,8 @@ Environment knobs:
 | `INKSPEED_NORM_NT`, `INKSPEED_ACT_NT`, `INKSPEED_READ_P_NT` | threads per row for the norm (768), activation (576) and message read (768) |
 | `INKSPEED_DRAFT_BITS=8\|4\|16`, `INKSPEED_DRAFT_MMA=0` | drafter block weights (8-bit through the matrix-unit product by default) |
 | `INKSPEED_MMA_CT`, `INKSPEED_MMA_STEPS` | matrix-unit product: column tiles a simdgroup (1), 64-wide K steps a simdgroup (~9) |
-| `INKSPEED_LOWMEM=1`, `INKSPEED_EXPERT_SLOTS=N` | **low-memory mode**: N experts a layer resident (48 with LOWMEM), the rest read from the shards on demand |
+| `INKSPEED_LOWMEM=1\|0`, `INKSPEED_EXPERT_SLOTS=N` | **low-memory mode**: on by itself on small machines (below); force it on (48 experts a layer) or off, or pick N |
+| `INKSPEED_ASSUME_MEM_GB=N` | pretend the machine has N GB (to test the automatic low-memory choice) |
 | `INKSPEED_ROUTELOG=path` | write every visit's routed experts (for `bench/routesim.py`) |
 | `INKSPEED_CHUNK_PREFILL=1` | prefill in 8-row pieces of the fused path, as low-memory mode does (diagnostic) |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
@@ -384,7 +385,19 @@ Sharing each x fragment across 2-8 column tiles made it slower, not faster. So i
 traffic: at 4 bits a step carries only 256 bytes of weights per simdgroup against 8 MMAs and
 their loads. The matrix units pay off where they replace bf16 reads, not against 4-bit matvecs.
 
-## Low-memory mode (`INKSPEED_LOWMEM=1`)
+## Low-memory mode (automatic, or `INKSPEED_LOWMEM=1`)
+
+It turns on by itself when the machine has under 24 GiB (MTPLX's floor for this pack) or under
+~19 GB available when the model loads (normal mode peaks near 17 GB). It keeps as many experts a
+layer as half the machine affords after ~2.5 GB of non-expert weights and runtime, from 32 to 96.
+32 is the floor because a 4-row verify can route to 32 distinct experts. Prompt pieces shrink
+with the slots (slots / 8 rows), for the same reason.
+
+| machine (`INKSPEED_ASSUME_MEM_GB`) | slots | `generate` | `speculate -d 3` | peak footprint gen / spec |
+|---|---|---|---|---|
+| 24 GiB+ with memory free | off | 86 | 133 | ~16.9 GB |
+| 16 GB | 51 | 24.6 | 40.7 | 7.5 / 8.4 GB |
+| 12 GB and below | 32 | ~21 | ~36 | 5.4 / 6.4 GB |
 
 Of the ~16 GB the model takes, 13.8 GB is the routed experts: 24 MoE layers x 128 experts x
 4.48 MB. Low-memory mode keeps 48 slots per layer (5.2 GB; `INKSPEED_EXPERT_SLOTS=N` for another

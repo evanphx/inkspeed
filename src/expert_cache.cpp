@@ -1,8 +1,11 @@
 #include "expert_cache.h"
 
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,11 +25,52 @@ using json = nlohmann::json;
 ExpertCache* expert_cache() { return g_cache; }
 void set_expert_cache(ExpertCache* c) { g_cache = c; }
 
+namespace {
+// Physical memory and what is available now (free + inactive + purgeable + speculative pages),
+// in bytes. INKSPEED_ASSUME_MEM_GB=N pretends both are N GB (to test the automatic choice).
+std::pair<double, double> memory_bytes() {
+  if (const char* e = std::getenv("INKSPEED_ASSUME_MEM_GB")) {
+    double b = std::atof(e) * 1e9;
+    return {b, b};
+  }
+  uint64_t total = 0;
+  size_t len = sizeof(total);
+  sysctlbyname("hw.memsize", &total, &len, nullptr, 0);
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  double avail = static_cast<double>(total);
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm),
+                        &count) == KERN_SUCCESS) {
+    vm_size_t page = 0;
+    host_page_size(mach_host_self(), &page);
+    avail = static_cast<double>(vm.free_count + vm.inactive_count + vm.purgeable_count +
+                                vm.speculative_count) * page;
+  }
+  return {static_cast<double>(total), avail};
+}
+}  // namespace
+
+// Experts kept per layer (0 = all resident). Explicit settings win: INKSPEED_EXPERT_SLOTS=N,
+// INKSPEED_LOWMEM=1 (48) or 0 (off). Otherwise the mode turns on by itself when the machine has
+// under 24 GiB (MTPLX's floor for this pack) or under ~19 GB available now (normal mode peaks
+// near 17 GB), with as many slots as half the memory affords (32-96 a layer).
 int expert_slots_requested() {
   static int v = [] {
     if (const char* e = std::getenv("INKSPEED_EXPERT_SLOTS")) return std::atoi(e);
     if (const char* e = std::getenv("INKSPEED_LOWMEM")) return std::atoi(e) ? 48 : 0;
-    return 0;
+    auto [total, avail] = memory_bytes();
+    const double normal_peak = 17e9, headroom = 2e9;
+    if (total >= 24.0 * (1ull << 30) && avail >= normal_peak + headroom) return 0;
+    // Budget: what's available, but at most half the machine (the OS and other apps keep the
+    // rest); minus the non-expert weights, drafter and runtime (~2.5 GB). One slot in every
+    // layer costs 24 x 4.48 MB.
+    double budget = std::min(avail, total / 2) - 2.5e9;
+    int slots = std::clamp(static_cast<int>(budget / (24 * 4.48e6)), 32, 96);
+    fprintf(stderr,
+            "[inkspeed] %.1f GB of memory, %.1f GB available: low-memory mode on, %d experts a "
+            "layer (INKSPEED_LOWMEM=0 turns it off)\n",
+            total / 1e9, avail / 1e9, slots);
+    return slots;
   }();
   return v;
 }

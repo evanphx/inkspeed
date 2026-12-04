@@ -617,13 +617,14 @@ ForwardOut Model::forward(const mx::array& ids, Cache& cache, bool capture, bool
     // Low-memory mode: only the fused path serves experts from the cache, so prompts run as
     // 8-row pieces of it (the reference path would read every expert).
     if (!fast_enabled()) throw std::runtime_error("low-memory mode needs the fused path (INKSPEED_FAST)");
-    int T = ids.shape(1);
-    if (T > 8) {
-      if (tape) throw std::runtime_error("low-memory mode: taped forward over 8 rows");
+    // a piece of R rows routes to at most 8R distinct experts a layer, which must fit the slots
+    int T = ids.shape(1), R = experts_ ? std::clamp(experts_->slots() / 8, 1, 8) : 8;
+    if (T > R) {
+      if (tape) throw std::runtime_error("low-memory mode: taped forward over the slot limit");
       std::vector<mx::array> hs;
       std::vector<std::vector<mx::array>> caps;
-      for (int t0 = 0; t0 < T; t0 += 8) {
-        auto o = forward(mx::slice(ids, {0, t0}, {1, std::min(T, t0 + 8)}), cache, capture, false);
+      for (int t0 = 0; t0 < T; t0 += R) {
+        auto o = forward(mx::slice(ids, {0, t0}, {1, std::min(T, t0 + R)}), cache, capture, false);
         mx::eval(o.hidden);
         hs.push_back(o.hidden);
         caps.push_back(o.captures);
