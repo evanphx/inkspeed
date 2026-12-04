@@ -1,0 +1,7 @@
+build/
+.venv/
+__pycache__/
+.swt/
+*.trace
+# Regenerate with tools/golden.py (MTPLX's venv python); 43 MB
+golden/*.safetensors

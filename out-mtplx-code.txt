@@ -1,0 +1,49 @@
+The user wants a Python implementation of an LRU cache with O(1) get/put using a dict and doubly linked list. Let me write a clean, well-documented implementation.
+
+Key design:
+- Doubly linked list where head is most recently used, tail is least recently used (or vice versa). Common approach: head = most recently used, tail = least recently used.
+- Dict mapping key -> node.
+- get(key): if key in dict, move node to front, return value. Else return None (or raise KeyError — typically return None or a default).
+- put(key, value): if key exists, update value and move to front. Else create new node, insert at front, add to dict. If size exceeds capacity, remove tail node and delete from dict.
+
+Node class: __slots__ for memory efficiency.
+
+Let me write it:
+
+```python
+class _Node:
+    __slots__ = ("key", "value", "prev", "next")
+
+    def __init__(self, key, value):
+        self.key = key
+        self.value = value
+        self.prev = None
+        self.next = None
+```
+
+Cache:
+
+```python
+class LRUCache:
+    def __init__(self, capacity):
+        if capacity <= 0:
+            raise ValueError("capacity must be a positive integer")
+        self._capacity = capacity
+        self._size = 0
+        self._map = {}
+        # sentinel head/tail
+        self._head = _Node(None, None)  # most recently used
+        self._tail = _Node(None, None)  # least recently used
+        self._head.next = self._tail
+        self._tail.prev = self._head
+```
+
+Helpers: _remove(node), _insert_front(node), _move_to_front(node).
+
+get:
+```python
+def get(self, key):
+    node = self._map.get(key)
+    if node is None:
+        return None
+    self._move_to_front(node)

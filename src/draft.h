@@ -1,0 +1,49 @@
+// DSpark block drafter (MTPLX `mtplx/models/inkling/draft.py`): three small transformer blocks
+// attend to committed target features, and a Markov RNN head refines a chain of guesses.
+#pragma once
+#include <vector>
+
+#include "model.h"
+
+namespace inkling {
+
+struct DraftCache {
+  std::vector<KVState> blocks;          // one per draft block
+  std::optional<mx::array> markov_ctx;  // mixed feature of the last committed row [1, 1, D]
+};
+
+class Drafter {
+ public:
+  Drafter(std::unordered_map<std::string, mx::array> weights, const json& mtp_config,
+          const Model& target);
+  DraftCache make_cache() const;
+  // Feed committed target captures (one [1, T, D] per capture visit).
+  void observe(const std::vector<mx::array>& captures, DraftCache& cache) const;
+  // Up to block_size-1 greedy guesses following `anchor` ([count] int32, lazy).
+  mx::array propose(const mx::array& anchor, DraftCache& cache, int count) const;
+  int block_size() const { return width_; }
+
+ private:
+  struct Block {
+    std::unordered_map<std::string, mx::array> w;
+    bool sliding;
+    const mx::array& operator[](const std::string& k) const { return w.at(k); }
+  };
+  mx::array mix(const std::vector<mx::array>& features, int row, const mx::array& weight) const;
+  mx::array heads(const Block& b, const mx::array& x, const std::string& name) const;
+  mx::array rotate(const mx::array& x, int pos) const;
+  std::pair<mx::array, mx::array> block_forward(const Block& b, const mx::array& hidden,
+                                                const std::optional<mx::array>& residual,
+                                                KVState& entry) const;
+  void build_fold();
+
+  const Model& target_;
+  std::vector<Block> blocks_;
+  std::unordered_map<std::string, mx::array> markov_;
+  mx::array blend_ = mx::array(0.0f), mask_ = mx::array(0.0f), output_norm_ = mx::array(0.0f);
+  mx::array folded_ = mx::array(0.0f);  // [vocab, rank + 1]: unembed @ [hidden_out | bias]
+  int width_ = 8, rank_ = 256, head_dim_ = 128, window_ = 1024;
+  float eps_ = 1e-6f, rope_theta_ = 1e6f;
+};
+
+}  // namespace inkling

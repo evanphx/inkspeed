@@ -1,0 +1,224 @@
+#include "draft.h"
+
+#include <cmath>
+#include <stdexcept>
+
+namespace inkling {
+
+static mx::array f32(const mx::array& a) { return mx::astype(a, mx::float32); }
+static mx::array lin(const mx::array& x, const mx::array& w) { return mx::matmul(x, mx::transpose(w)); }
+
+Drafter::Drafter(std::unordered_map<std::string, mx::array> w, const json& mc, const Model& target)
+    : target_(target) {
+  auto take = [&](const std::string& k) {
+    auto it = w.find(k);
+    if (it == w.end()) throw std::runtime_error("missing draft tensor: " + k);
+    auto a = it->second;
+    w.erase(it);
+    return a;
+  };
+  auto fuse = take("fuse_weight");
+  blend_ = mx::astype(mx::softmax(f32(fuse), -1), fuse.dtype());
+  mask_ = take("mask_embed");
+  output_norm_ = take("norm.weight");
+  width_ = mc["block_size"];
+  rank_ = mc["markov_rank"];
+  head_dim_ = mc["head_dim"];
+  window_ = mc["sliding_window_size"];
+  eps_ = mc["rms_norm_eps"];
+  rope_theta_ = mc["rope_theta"];
+  auto local = mc["local_layer_ids"].get<std::vector<int>>();
+  int n = mc["num_hidden_layers"];
+  for (int i = 0; i < n; ++i) {
+    Block b;
+    auto stem = "layers." + std::to_string(i) + ".";
+    for (auto it = w.begin(); it != w.end();) {
+      if (it->first.rfind(stem, 0) == 0) {
+        auto k = it->first.substr(stem.size());
+        // context projections carry their suffix after 'proj' on disk
+        if (k == "self_attn.k_proj_ctx.weight") k = "self_attn.k_ctx_proj.weight";
+        if (k == "self_attn.v_proj_ctx.weight") k = "self_attn.v_ctx_proj.weight";
+        b.w.emplace(k, it->second);
+        it = w.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    b.sliding = std::find(local.begin(), local.end(), i) != local.end();
+    blocks_.push_back(std::move(b));
+  }
+  for (auto it = w.begin(); it != w.end();) {
+    if (it->first.rfind("markov_head.", 0) == 0) {
+      markov_.emplace(it->first.substr(12), it->second);
+      it = w.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!w.empty()) throw std::runtime_error("unknown draft tensor: " + w.begin()->first);
+
+  // Materialize (see Model: lazy loads must not leak into compiled graphs) and fold the head.
+  std::vector<mx::array> all{blend_, mask_, output_norm_};
+  for (auto& b : blocks_)
+    for (auto& [k, a] : b.w) all.push_back(a);
+  for (auto& [k, a] : markov_) all.push_back(a);
+  mx::eval(all);
+  build_fold();
+}
+
+// folded = unembed_rows(f32) @ [hidden_out.weight | hidden_out.bias]  -> [vocab, rank + 1] bf16
+void Drafter::build_fold() {
+  auto& W = target_.unembed();
+  auto hw = markov_.at("hidden_out.weight"), hb = markov_.at("hidden_out.bias");
+  auto projection = f32(mx::concatenate({hw, mx::expand_dims(hb, 1)}, 1));
+  int vocab = target_.config().vocab;
+  std::vector<mx::array> tiles;
+  for (int first = 0; first < vocab; first += 4096) {
+    int end = std::min(first + 4096, vocab);
+    auto rows = mx::dequantize(mx::slice(W.w, {first, 0}, {end, W.w.shape(1)}),
+                               mx::slice(*W.scales, {first, 0}, {end, W.scales->shape(1)}),
+                               mx::slice(*W.biases, {first, 0}, {end, W.biases->shape(1)}),
+                               W.group_size, W.bits);
+    auto tile = mx::astype(mx::matmul(f32(rows), projection), hw.dtype());
+    mx::eval(tile);
+    tiles.push_back(tile);
+  }
+  folded_ = mx::concatenate(tiles, 0);
+  mx::eval(folded_);
+}
+
+DraftCache Drafter::make_cache() const {
+  DraftCache c;
+  for (auto& b : blocks_) {
+    KVState kv;
+    kv.sliding = b.sliding;
+    kv.window = window_;
+    c.blocks.push_back(kv);
+  }
+  return c;
+}
+
+mx::array Drafter::mix(const std::vector<mx::array>& features, int row, const mx::array& weight) const {
+  if (row < 0) row += blend_.shape(0);
+  auto dtype = features[0].dtype();
+  mx::array mixed = mx::array(0.0f);
+  for (size_t i = 0; i < features.size(); ++i) {
+    auto term = mx::multiply(f32(features[i]),
+                             f32(mx::slice(blend_, {row, (int)i}, {row + 1, (int)i + 1})));
+    mixed = i == 0 ? term : mx::add(mixed, term);
+  }
+  return mx::astype(mx::fast::rms_norm(mx::reshape(mixed, features[0].shape()), weight, eps_), dtype);
+}
+
+mx::array Drafter::heads(const Block& b, const mx::array& x, const std::string& name) const {
+  auto p = lin(x, b["self_attn." + name + "_proj.weight"]);
+  return mx::transpose(mx::reshape(p, {x.shape(0), x.shape(1), -1, head_dim_}), {0, 2, 1, 3});
+}
+
+mx::array Drafter::rotate(const mx::array& x, int pos) const {
+  return mx::fast::rope(x, head_dim_, false, rope_theta_, 1.0f, pos);
+}
+
+void Drafter::observe(const std::vector<mx::array>& captures, DraftCache& cache) const {
+  for (size_t row = 0; row < blocks_.size(); ++row) {
+    auto& b = blocks_[row];
+    auto& entry = cache.blocks[row];
+    auto features = mix(captures, (int)row, b["dflare_norm.weight"]);
+    int pos = entry.offset;
+    if (b.sliding && features.shape(1) > window_) {
+      int skip = features.shape(1) - window_;
+      pos += skip;
+      entry.offset += skip;
+      features = mx::slice(features, {0, skip, 0}, features.shape());
+    }
+    auto keys = mx::fast::rms_norm(heads(b, features, "k_ctx"), b["self_attn.k_norm_ctx.weight"], eps_);
+    keys = rotate(keys, pos);
+    auto values = heads(b, features, "v_ctx");
+    entry.update(keys, values);
+  }
+  std::vector<mx::array> last;
+  for (auto& h : captures) {
+    int t = h.shape(1);
+    last.push_back(mx::slice(h, {0, t - 1, 0}, {h.shape(0), t, h.shape(2)}));
+  }
+  cache.markov_ctx = mix(last, -1, markov_.at("dflare_norm.weight"));
+}
+
+std::pair<mx::array, mx::array> Drafter::block_forward(const Block& b, const mx::array& hidden,
+                                                       const std::optional<mx::array>& residual,
+                                                       KVState& entry) const {
+  auto dtype = hidden.dtype();
+  auto summed = residual ? mx::add(f32(hidden), f32(*residual)) : hidden;
+  // attend: block rows see the committed context (last window rows) plus each other, unmasked
+  auto x = mx::astype(mx::fast::rms_norm(summed, b["input_layernorm.weight"], eps_), dtype);
+  // committed context: the last `window` rows (sliding) or every row (global) of the buffer
+  int from = entry.sliding ? std::max(0, entry.len - window_) : 0;
+  auto key = mx::slice(*entry.k, {0, 0, from, 0}, {1, entry.k->shape(1), entry.len, head_dim_});
+  auto value = mx::slice(*entry.v, {0, 0, from, 0}, {1, entry.v->shape(1), entry.len, head_dim_});
+  auto q = rotate(mx::fast::rms_norm(heads(b, x, "q"), b["self_attn.q_norm.weight"], eps_), entry.offset);
+  auto k = rotate(mx::fast::rms_norm(heads(b, x, "k"), b["self_attn.k_norm.weight"], eps_), entry.offset);
+  auto out = mx::fast::scaled_dot_product_attention(
+      q, mx::concatenate({key, k}, 2), mx::concatenate({value, heads(b, x, "v")}, 2),
+      std::pow(static_cast<float>(head_dim_), -0.5f));
+  auto attn = lin(mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {x.shape(0), x.shape(1), -1}),
+                  b["self_attn.o_proj.weight"]);
+  summed = mx::add(f32(mx::astype(summed, dtype)), f32(attn));
+  auto h = mx::astype(mx::fast::rms_norm(summed, b["post_attention_layernorm.weight"], eps_), dtype);
+  auto gate = f32(lin(h, b["mlp.gate_proj.weight"]));
+  auto up = f32(lin(h, b["mlp.up_proj.weight"]));
+  auto silu = mx::multiply(gate, mx::sigmoid(gate));
+  auto mlp = lin(mx::astype(mx::multiply(silu, up), dtype), b["mlp.down_proj.weight"]);
+  return {mlp, mx::astype(summed, dtype)};
+}
+
+mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count) const {
+  if (count < 1 || count >= width_) throw std::runtime_error("draft count exceeds trained block");
+  auto embed = target_.embed(mx::reshape(anchor, {1, 1}));
+  auto dtype = embed.dtype();
+  int D = embed.shape(-1);
+  auto masks = mx::broadcast_to(mask_, {1, width_ - 1, D});
+  auto h = mx::concatenate({embed, masks}, 1);
+  std::optional<mx::array> residual;
+  for (size_t i = 0; i < blocks_.size(); ++i) {
+    auto [nh, nr] = block_forward(blocks_[i], h, residual, cache.blocks[i]);
+    h = nh;
+    residual = nr;
+  }
+  h = mx::astype(mx::fast::rms_norm(mx::add(f32(h), f32(*residual)), output_norm_, eps_), dtype);
+  h = mx::slice(h, {0, 1, 0}, {1, count + 1, D});
+  auto base = mx::slice(linear(h, target_.unembed()), {0, 0, 0},
+                        {1, count, target_.config().vocab});
+
+  auto weights = f32(markov_.at("rnn_proj.weight"));  // [3r, 2r + 2D]
+  int r = rank_;
+  auto inputs = mx::concatenate({h, mx::broadcast_to(*cache.markov_ctx, h.shape())}, -1);
+  auto conditioned = mx::add(lin(f32(inputs), mx::slice(weights, {0, 2 * r}, weights.shape())),
+                             f32(markov_.at("rnn_proj.bias")));
+  auto w_state = mx::slice(weights, {0, 0}, {weights.shape(0), 2 * r});
+  int V = folded_.shape(0);
+  auto fold_bias = mx::reshape(mx::slice(folded_, {0, r}, {V, r + 1}), {V});
+  auto fold_mat = mx::slice(folded_, {0, 0}, {V, r});
+  auto state = mx::zeros({1, r}, dtype);
+  auto prev = mx::reshape(anchor, {1});
+  std::vector<mx::array> guesses;
+  for (int i = 0; i < count; ++i) {
+    auto in = mx::concatenate({state, mx::take(markov_.at("markov_w1.weight"), prev, 0)}, -1);
+    auto cond_i = mx::reshape(mx::slice(conditioned, {0, i, 0}, {1, i + 1, 3 * r}), {1, 3 * r});
+    auto update = mx::astype(mx::add(lin(f32(in), w_state), cond_i), dtype);
+    auto parts = mx::split(update, 3, -1);
+    auto gate = mx::astype(mx::sigmoid(f32(parts[0])), dtype);
+    state = mx::add(mx::multiply(gate, state),
+                    mx::multiply(mx::subtract(mx::array(1.0f, dtype), gate),
+                                 mx::astype(mx::tanh(f32(parts[1])), dtype)));
+    auto signal = mx::astype(mx::tanh(f32(parts[2])), dtype);
+    auto bias = mx::addmm(fold_bias, signal, mx::transpose(fold_mat));
+    auto scores = mx::add(mx::reshape(mx::slice(base, {0, i, 0}, {1, i + 1, base.shape(2)}),
+                                      {1, base.shape(2)}),
+                          bias);
+    prev = mx::astype(mx::argmax(scores, -1), mx::int32);
+    guesses.push_back(prev);
+  }
+  return mx::concatenate(guesses, 0);
+}
+
+}  // namespace inkling

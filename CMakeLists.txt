@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.24)
+# This machine's Command Line Tools ship a macOS 27 SDK newer than their linker understands;
+# default to Xcode's SDK when present (override with -DCMAKE_OSX_SYSROOT=...).
+set(_XCODE_SDK "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk")
+if(NOT DEFINED CMAKE_OSX_SYSROOT AND EXISTS "${_XCODE_SDK}")
+  set(CMAKE_OSX_SYSROOT "${_XCODE_SDK}" CACHE PATH "")
+endif()
+project(inkspeed LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# MLX C++ library from the project's pinned venv (mlx==0.32.2, same as MTPLX 2.13.3).
+#   uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2
+execute_process(
+  COMMAND ${CMAKE_SOURCE_DIR}/.venv/bin/python -c "import mlx.core, os; print(os.path.dirname(mlx.core.__file__))"
+  OUTPUT_VARIABLE MLX_PY_DIR OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set(MLX_DIR "${MLX_PY_DIR}/share/cmake/MLX")
+find_package(MLX CONFIG REQUIRED)
+find_package(nlohmann_json REQUIRED)
+
+add_library(inkling STATIC
+  src/weights.cpp
+  src/kernels.cpp
+  src/model.cpp
+  src/draft.cpp
+  src/fast.cpp
+  src/tokenizer.cpp
+  src/gputime.cpp
+)
+target_include_directories(inkling PUBLIC src ${MLX_PY_DIR}/include/metal_cpp)
+target_link_libraries(inkling PUBLIC mlx nlohmann_json::nlohmann_json icucore)
+target_compile_options(inkling PUBLIC -Wall -Wno-sign-compare)
+set_target_properties(inkling PROPERTIES BUILD_RPATH "${MLX_PY_DIR}/lib")
+
+add_executable(inkspeed src/main.cpp)
+target_link_libraries(inkspeed PRIVATE inkling)
+set_target_properties(inkspeed PROPERTIES BUILD_RPATH "${MLX_PY_DIR}/lib")

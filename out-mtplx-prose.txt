@@ -1,0 +1,15 @@
+The user wants an explanation of TCP congestion control mechanisms: slow start, congestion avoidance, fast retransmit, fast recovery, in about 400 words. Need produce final answer around 400 words. Need ensure accuracy.
+
+Let's recall details:
+TCP congestion control aims to keep network queues from overflowing by regulating sending rate. Key variables: cwnd (congestion window), ssthresh (slow start threshold), rwnd (receiver window). Effective send window = min(cwnd, rwnd). Sender limits unacked data to that.
+
+Slow start: after connection start or after timeout (cwnd reset to 1 MSS, ssthresh set), cwnd grows exponentially: each ACK increases cwnd by ~1 MSS (or per ACK), so after k RTTs cwnd ~ 2^k MSS. When cwnd reaches ssthresh, switch to congestion avoidance. If loss detected (timeout), cwnd reset to 1 MSS, ssthresh = max(cwnd/2, 2 MSS) (or half), back to slow start.
+
+Congestion avoidance: cwnd grows linearly, roughly 1 MSS per RTT (additive increase). On loss (timeout), multiplicative decrease: ssthresh = cwnd/2, cwnd = 1 MSS (or 2), slow start. On triple duplicate ACK, fast retransmit/recovery.
+
+Fast retransmit: when sender receives 3 duplicate ACKs for same segment (indicating likely loss), it retransmits the missing segment immediately rather than waiting for RTO. This avoids long timeout.
+
+Fast recovery: after fast retransmit, TCP enters fast recovery. ssthresh = cwnd/2 (or max(cwnd/4?) Need be precise: In Reno, on triple duplicate ACK: ssthresh = cwnd/2; cwnd = ssthresh + 3*MSS (or cwnd = ssthresh + 3 MSS) and retransmit; during fast recovery, each additional duplicate ACK increases cwnd by 1 MSS (inflating), and when ACK for new data arrives, cwnd = ssthresh (deflate), exit to congestion avoidance. Need phrase carefully.
+
+Need mention Reno vs NewReno maybe. Keep about 400 words. Need explain mechanisms and interactions.
+
