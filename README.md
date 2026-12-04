@@ -46,6 +46,7 @@ Environment knobs:
 | `INKSPEED_GPUTIME=peek` | GPU busy time and idle gaps per step, from every command buffer (no extra splits) |
 | `INKSPEED_FOLD_BITS=8\|4\|16` | drafter's folded Markov table: 8-bit (default), 4-bit or bf16 |
 | `INKSPEED_TREESTATS=1` | `speculate`: rank of the target's token in the drafter's scores at the first rejection |
+| `INKSPEED_NORM_NT`, `INKSPEED_ACT_NT`, `INKSPEED_READ_P_NT` | threads per row for the norm (768), activation (576) and message read (768) |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
@@ -149,7 +150,7 @@ bit for bit, including its 16-lane butterfly sum.
 | MTPLX, no speculation | 59 | 58 |
 | MTPLX, default (depth 3) | 99–103 | 80–82 |
 | inkspeed `generate`, reference path (exact) | 30 | 30 |
-| **inkspeed `generate`, fused (default)** | **78** | **78** |
+| **inkspeed `generate`, fused (default)** | **86** | **86** |
 | inkspeed `speculate -d 3`, reference path | 52 | 40 |
 | **inkspeed `speculate -d 3`, fused (default)** | **131** | **97** |
 | inkspeed `speculate -d 4`, fused | 133 | 91 |
@@ -331,6 +332,24 @@ the cost; draining and refilling the GPU is. Two fusions, both slower:
 
 A small kernel's cost here is mostly its own serial latency, not the boundary around it. What
 would still help is making individual small kernels faster, not merging launches.
+
+### Small kernels: their serial chains
+
+Profiling the small kernels one by one showed the cost was serial latency inside them:
+- **Threadgroup reductions.** After the barrier, every thread summed all `nsg` partials from
+  threadgroup memory: ~240 serial loads for a 768-thread read with 10 sums. Now each simdgroup
+  loads one partial a lane and finishes with `simd_sum` / `simd_max`. The tail read went
+  27.9 -> 18.0 µs, and the attention read 13.5 -> 10.9 µs.
+- **FP4 epilogues are long serial chains per value**, so fewer values a thread wins:
+  - The final norm + FP4 went from 256 to 768 threads a row (37.9 -> 16.9 µs).
+  - The activation went from 384 to 576 threads a pair (19.9 -> 14.3 µs).
+  - The message read went to 768 threads (16.8 -> 14.3; 256 had won under the old reductions).
+
+The 4-row verify went 20.1 -> ~18.8 ms, and `generate` went 78 -> 86 tok/s. Numerics moved
+within the fast path's tolerance (golden KL mean 9.5e-3 -> 6.7e-3, argmax 100%). That changed
+the code benchmark's text (170 -> 179 rounds), so its tok/s held while rounds got ~5% shorter.
+The projections at 4 rows (~300 GB/s) didn't respond to layout: the same input re-read limit
+as the drafter (see below).
 
 ## What to try next
 

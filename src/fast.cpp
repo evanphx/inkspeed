@@ -39,26 +39,22 @@ const char* kCommon = R"(
 inline float rbf(float x) { return float(bfloat16_t(x)); }
 
 // Sum K values over a threadgroup of `nsg` simdgroups; every thread receives the totals.
+// After the barrier each simdgroup reduces the nsg partials itself: lane g loads partial g and
+// a simd_sum finishes (one load a value, not nsg serial loads).
 template <int K>
 inline void tg_sum(thread float* acc, threadgroup float* scratch, uint sg, uint lane, uint nsg) {
   for (int k = 0; k < K; ++k) acc[k] = simd_sum(acc[k]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0) for (int k = 0; k < K; ++k) scratch[sg * K + k] = acc[k];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int k = 0; k < K; ++k) {
-    float s = 0;
-    for (uint g = 0; g < nsg; ++g) s += scratch[g * K + k];
-    acc[k] = s;
-  }
+  for (int k = 0; k < K; ++k) acc[k] = simd_sum(lane < nsg ? scratch[lane * K + k] : 0.0f);
 }
 inline float tg_max(float v, threadgroup float* scratch, uint sg, uint lane, uint nsg) {
   v = simd_max(v);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0) scratch[sg] = v;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float m = scratch[0];
-  for (uint g = 1; g < nsg; ++g) m = max(m, scratch[g]);
-  return m;
+  return simd_max(lane < nsg ? scratch[lane] : -INFINITY);
 }
 
 // MTPLX's NVFP4 activation rounding (activations._quantizer), one 16-value block per thread.
@@ -147,7 +143,10 @@ struct ReadSpec {
   bool conv;     // partial = f32(bf16(conv(attn))) + (boundary ? 0 : x)
   bool boundary;
   bool fp4 = false;  // also emit the FP4-rounded output (expert input) and its outer scale
-  int threads() const { return p && !conv ? 256 : 768; }
+  int threads() const {
+    static int pnt = std::getenv("INKSPEED_READ_P_NT") ? std::atoi(std::getenv("INKSPEED_READ_P_NT")) : 768;
+    return p && !conv ? pnt : 768;
+  }
   std::string key() const {
     std::ostringstream o;
     o << "read_nb" << nb << "_q" << nq << "_w" << nw << "_s" << nsrc << "_p" << p << "_m" << mq_base
@@ -380,10 +379,16 @@ Kernel make_ctrl_mix() {  // one thread per (source, row, channel); weights stre
   return mx::fast::metal_kernel("inkspeed_ctrl_mix2", {"state", "cf", "cg", "h", "m"}, {"hc"}, src);
 }
 
+// Threads per row: 768 (3 values a thread) unless INKSPEED_NORM_NT says otherwise. The FP4
+// epilogue is a serial chain per value, so fewer values a thread is what makes it fast.
+int norm_nt() {
+  static int v = std::getenv("INKSPEED_NORM_NT") ? std::atoi(std::getenv("INKSPEED_NORM_NT")) : 768;
+  return v;
+}
 Kernel make_norm_rows(bool fp4) {  // out[s, r] = bf16(rms_norm(x[s, r]) * w[nw == 1 ? 0 : s])
   std::ostringstream src;
-  src << "const float EPS = " << flit(1e-6f) << ";\n" << R"(
-  constexpr int D = 2304, NT = 256, E = D / NT;
+  src << "const float EPS = " << flit(1e-6f) << ";\nconstexpr int NT = " << norm_nt() << ";\n" << R"(
+  constexpr int D = 2304, E = D / NT;
   uint row = threadgroup_position_in_grid.x, s = threadgroup_position_in_grid.y;
   uint t = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
   uint lane = thread_index_in_simdgroup;
@@ -392,7 +397,7 @@ Kernel make_norm_rows(bool fp4) {  // out[s, r] = bf16(rms_norm(x[s, r]) * w[nw 
   float v[E], a[1] = {0};
   int o = (s * W + row) * D;
   for (int e = 0; e < E; ++e) { v[e] = x[o + t + e * NT]; a[0] += v[e] * v[e]; }
-  tg_sum<1>(a, scratch, sg, lane, 8);
+  tg_sum<1>(a, scratch, sg, lane, NT / 32);
   float iv = metal::precise::rsqrt(a[0] / D + EPS);
   int wi = NW == 1 ? 0 : int(s);
   float ov[E], pk = 0;
@@ -405,13 +410,13 @@ Kernel make_norm_rows(bool fp4) {  // out[s, r] = bf16(rms_norm(x[s, r]) * w[nw 
   }
 )";
   if (fp4) src << R"(
-  float peak = tg_max(pk, scratch, sg, lane, 8);
+  float peak = tg_max(pk, scratch, sg, lane, NT / 32);
   for (int e = 0; e < E; ++e) xin[row * D + t + e * NT] = fp4_lane(ov[e], peak, lane);
   if (t == 0) rs[row] = peak / 1536.0f;
 )";
   std::vector<std::string> outs{"out"};
   if (fp4) outs.insert(outs.end(), {"xin", "rs"});
-  return mx::fast::metal_kernel(std::string("inkspeed_norm_rows") + (fp4 ? "_fp4" : ""),
+  return mx::fast::metal_kernel(std::string("inkspeed_norm_rows") + (fp4 ? "_fp4" : "") + "_" + std::to_string(norm_nt()),
                                 {"x", "nw"}, outs, src.str(), kCommon);
 }
 
@@ -691,15 +696,20 @@ Kernel make_act() {
                                 kCommon);
 }
 
-Kernel make_act2() {  // one 384-thread threadgroup per routed pair; 3 values a thread
-  const char* src = R"(
-  constexpr int I = 1152, NT = 384;
+int act_nt() {  // threads per routed pair (INKSPEED_ACT_NT; 1152 / NT values a thread)
+  static int v = std::getenv("INKSPEED_ACT_NT") ? std::atoi(std::getenv("INKSPEED_ACT_NT")) : 576;
+  return v;
+}
+Kernel make_act2() {  // one threadgroup per routed pair
+  std::string src = "constexpr int NT = " + std::to_string(act_nt()) + ";\n";
+  src += R"(
+  constexpr int I = 1152, E = I / NT;
   uint i = threadgroup_position_in_grid.x, t = thread_position_in_threadgroup.x;
   uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
   threadgroup float scratch[NT / 32];
   float s = rs[i / 8] * o13[ex[i]];
-  float mv[3], pk = 0;
-  for (int j = 0; j < 3; ++j) {
+  float mv[E], pk = 0;
+  for (int j = 0; j < E; ++j) {
     int k = t + j * NT;
     float2 gu2 = *(const device float2*)(gu + i * 2 * I + 2 * k);
     float g = rbf(gu2.x * s), u = rbf(gu2.y * s);
@@ -710,10 +720,10 @@ Kernel make_act2() {  // one 384-thread threadgroup per routed pair; 3 values a 
     pk = max(pk, abs(mv[j]));
   }
   float peak = tg_max(pk, scratch, sg, lane, NT / 32);
-  for (int j = 0; j < 3; ++j) mq[i * I + t + j * NT] = fp4_lane(mv[j], peak, lane);
+  for (int j = 0; j < E; ++j) mq[i * I + t + j * NT] = fp4_lane(mv[j], peak, lane);
   if (t == 0) rs2[i] = peak / 1536.0f;
 )";
-  return mx::fast::metal_kernel("inkspeed_act2", {"gu", "rs", "ex", "o13"}, {"mq", "rs2"}, src,
+  return mx::fast::metal_kernel("inkspeed_act2_" + std::to_string(act_nt()), {"gu", "rs", "ex", "o13"}, {"mq", "rs2"}, src,
                                 kCommon);
 }
 
@@ -2044,16 +2054,16 @@ static mx::array run_read(const ReadSpec& spec, std::vector<mx::array> inputs, i
   kbench.run(tag + "3norm", [&] {
     if (!spec.fp4)
       return kn(kbench.dep(std::vector<mx::array>{hc, ctrl[3]}), {{n, W, D}}, {mx::bfloat16},
-                {256 * W, n, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
+                {norm_nt() * W, n, 1}, {norm_nt(), 1, 1}, {}, std::nullopt, false, {});
     return kn(kbench.dep(std::vector<mx::array>{hc, ctrl[3]}), {{n, W, D}, {W, D}, {W}},
-              {mx::bfloat16, mx::float32, mx::float32}, {256 * W, n, 1}, {256, 1, 1}, {},
+              {mx::bfloat16, mx::float32, mx::float32}, {norm_nt() * W, n, 1}, {norm_nt(), 1, 1}, {},
               std::nullopt, false, {});
   });
   if (!spec.fp4)
-    return kn({hc, ctrl[3]}, {{n, W, D}}, {mx::bfloat16}, {256 * W, n, 1}, {256, 1, 1}, {},
+    return kn({hc, ctrl[3]}, {{n, W, D}}, {mx::bfloat16}, {norm_nt() * W, n, 1}, {norm_nt(), 1, 1}, {},
               std::nullopt, false, {})[0];
   auto no = kn({hc, ctrl[3]}, {{n, W, D}, {W, D}, {W}}, {mx::bfloat16, mx::float32, mx::float32},
-               {256 * W, n, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
+               {norm_nt() * W, n, 1}, {norm_nt(), 1, 1}, {}, std::nullopt, false, {});
   if (extra_out) extra_out->insert(extra_out->end(), {no[1], no[2]});
   return no[0];
 }
@@ -2379,8 +2389,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     auto gu = gputime::mark(panel(gspec, xin, gate_up_), "8.e.gu");
     auto& act = kernel_cache("act2", [] { return make_act2(); });
     auto ac = act({gu, xrs, pl[0], gate_up_.outer}, {{W * 8, 1152}, {W * 8}},
-                  {dspec.xh ? mx::float16 : mx::float32, mx::float32}, {384 * W * 8, 1, 1},
-                  {384, 1, 1}, {}, std::nullopt, false, {});
+                  {dspec.xh ? mx::float16 : mx::float32, mx::float32}, {act_nt() * W * 8, 1, 1},
+                  {act_nt(), 1, 1}, {}, std::nullopt, false, {});
     ac[0] = gputime::mark(ac[0], "8.e.act");
     auto dn = gputime::mark(panel(dspec, ac[0], down_), "8.e.dn");
     auto& comb = kernel_cache("combine", [] { return make_combine(); });
