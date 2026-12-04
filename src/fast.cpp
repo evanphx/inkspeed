@@ -2069,7 +2069,11 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   int P = msg ? msg_states->shape(2) : 0;
   auto zeros3 = [&](int c) { return mx::zeros({1, 3, c}, mx::float32); };
   auto state = [&](int slot, int c) { return st.conv[slot] ? *st.conv[slot] : zeros3(c); };
-  auto dummy = mx::zeros({1}, mx::float32);
+  static const mx::array dummy = [] {  // placeholder input for unused kernel arguments
+    auto z = mx::zeros({1}, mx::float32);
+    mx::eval(z);
+    return z;
+  }();
 
   // 1. depth read (+ controllers) + input norms -> [nsrc, W, D]
   int nsrc = (sliding_ && !msg) ? 1 : 3;

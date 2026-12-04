@@ -40,7 +40,11 @@ Environment knobs:
 | `INKSPEED_EXPERTS=wide\|panel\|mlx\|shared` | force an expert implementation (default: wide for 1 row, panel for 2-8) |
 | `INKSPEED_PANEL_GU=S,RPS,R,MC` / `_DN` | panel-product threadgroup layout (default 4,2,2,4) |
 | `INKSPEED_HEAD_MIN=n` | fused output head from n rows up (default 1; 9 = always MLX's) |
-| `INKSPEED_GPUTIME=1` | **GPU time per stage** from command-buffer timestamps (`profile`; see findings) |
+| `INKSPEED_GPUTIME=1` | **GPU time per stage** from command-buffer timestamps (`profile`, `speculate`; see findings) |
+| `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
+| `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
+| `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
+| `INKSPEED_PROJ3=0`, `INKSPEED_QMV=1` | separate MLX projections / our 4-bit product everywhere |
 | `INKSPEED_KBENCH=1` | time every fused stage in place, 32 copies each (warm caches: optimistic, see findings) |
 | `INKSPEED_ABLATE=read,post,attn,proj,oproj,experts,...` | skip stage groups to measure their in-pipeline cost (wrong output) |
 | `INKSPEED_ROUTESTATS=1` | print distinct experts per verify visit |
@@ -140,21 +144,28 @@ bit for bit, including its 16-lane butterfly sum.
 | MTPLX, no speculation | 59 | 58 |
 | MTPLX, default (depth 3) | 99–103 | 80–82 |
 | inkspeed `generate`, reference path (exact) | 30 | 30 |
-| **inkspeed `generate`, fused (default)** | **60** | **60** |
+| **inkspeed `generate`, fused (default)** | **78** | **78** |
 | inkspeed `speculate -d 3`, reference path | 52 | 40 |
-| **inkspeed `speculate -d 3`, fused (default)** | **105** | **85** |
+| **inkspeed `speculate -d 3`, fused (default)** | **121** | **90** |
+| inkspeed `speculate -d 4`, fused | 126 | 86 |
 
-Acceptance and tokens per round match MTPLX's own stats on the same prompts (2.92 against
-2.96 tokens a round on code). The speed comes from the target model's cost per row:
+Speculation results depend a little on the exact numerics: a kernel change that moves a near
+tie changes the text, and with it tokens per round. Compare runs on the same build.
 
-| `profile` eval time per step | before this round | now |
+| `profile` eval time per step | MTPLX parity (commit 543b8e6) | now |
 |---|---|---|
-| 1-row decode | 20.0 ms | 16.1 ms |
-| 4-row verify (distinct text rows) | 36.1 ms | 23.3 ms |
+| 1-row decode | 16.1 ms | 13.3 ms |
+| 4-row verify (distinct text rows) | 23.3 ms | 21.5 ms |
 
-Where a 4-row verify's GPU time goes now (ms per step): expert gate/up 5.5, expert down 3.6,
-attention post 1.7, MLP depth read (tail) 2.3 with its controller, expert activation 1.2,
-projections 1.2, attention 1.2, router 1.0, output projection 0.9, plan 0.6, head 0.6.
+A 4-row speculation round is ~24 ms: ~21.5 of verify GPU time, ~1.3 of drafter GPU time
+(its two vocabulary-sized passes), and ~1 ms where the GPU waits for the CPU to build the next
+round's graphs.
+
+Where a 4-row verify's GPU time goes (ms per step, `INKSPEED_GPUTIME`): expert gate/up 5.2,
+expert down 3.2, projections ~1.9, expert activation 1.1, attention 1.0, MLP depth read (tail)
+with its controller 1.6, output projection 0.9, post 0.7, router 0.6, plan 0.6, head 0.6.
+Each stage also carries ~3 µs of the marker's own command-buffer boundary (measured with a
+one-thread kernel).
 
 ## Findings
 
@@ -202,18 +213,48 @@ projections 1.2, attention 1.2, router 1.0, output projection 0.9, plan 0.6, hea
    expert and 8 output rows each, one code word per lane. It reaches ~540 GB/s on gate/up, and
    the rows that share an expert ride along almost free.
 
+### Second round (after reaching MTPLX)
+
+What moved the numbers:
+- **Attention in 32-key splits** (was 128): at real context lengths a split's serial loop over
+  keys was the cost. Attention + reduce went from ~71 to ~35 µs a visit; `generate` 60 -> 67.
+- **Depth reads with 768 threads per row** (3 values a thread): the MLP read with its FP4
+  epilogue went from 57 to 29 µs.
+- **One-row experts:** gate/up in the panel layout with the top-8 inside (GU7, 58 -> 46 µs);
+  down with a parallel FP4 prologue and 128 channels per threadgroup (49 -> 38 µs). Together
+  with the reads, `generate` went from 67 to 77.
+- **Router** with one threadgroup per expert and 16-byte loads (20 -> 12 µs at 4 rows).
+- **Fewer graph nodes:** the conv-state rollback used `take(arange)`, which MLX expands into
+  a gather kernel plus transposes per tensor (192 gather kernels a step); it is now a slice.
+  The step graph went from ~2,600 to ~1,900 nodes.
+- **Smaller ones:** post writes K/V rows straight into the cache, the three projections of a
+  visit with three sources share one launch, and FP4 down inputs are stored as half.
+
+Tried and dropped (measured, no gain):
+- **Adaptive draft depth** (MTPLX's `DepthByYield` idea). Neither a single acceptance rate
+  nor per-position rates beat a fixed depth 3 on these texts. Acceptance is steady within a
+  text, and real rounds grow by ~2 ms per extra row, not the profiled ~3.
+- **A frequency table for the drafter** (MTPLX's `draft_table`, also off by default there).
+  Token ids are not frequency-ordered in this vocabulary (only 34-48% of generated tokens are
+  below id 32,768), and there was no corpus to rank by.
+- **Prebuilding the next round's graphs for every outcome** while the GPU runs a verify. The
+  output was identical, but MLX's CPU costs (encode ~3 µs a node, build, and ~1 ms to free a
+  3,000-node graph) doubled the CPU work per round, and the CPU became the bottleneck.
+- **Our 4-bit product for single projections**: MLX's `quantized_matmul` is as fast or faster
+  for these sizes. Ours only wins where it replaces three launches with one.
+- **Register prefetch of the down weights** (36 registers): occupancy loss made it slower.
+
 ## What to try next
 
-Each of these is under ~1.5 ms of a ~23.5 ms verify:
-- **Expert down** (~420 GB/s against gate/up's ~540): rows are only 576 bytes, so a
-  threadgroup moves half the bytes per launch overhead. Try longer row tiles or half-precision
-  activations (MTPLX's `XH`).
-- **Glue around the experts:** router + plan, and activation + down. Fuse them with a
-  last-threadgroup-done pattern to drop two dependent launches a visit.
-- **MLP depth read (tail), 57 µs, and post, 36 µs:** each is a chain of full-row reductions in
-  one threadgroup per row. Split the rows across threadgroups with a second reduction pass.
-- **A native replay engine (MTPLX's) and on-GPU acceptance.** MTPLX measured replay at only
-  ~1 ms a verify over its MLX path, so this is lower value than it looked.
+- **A lighter dispatch path than `mx::fast::metal_kernel`.** Each call copies the kernel
+  source and hashes it at encode time, ~1-2 µs to build plus ~3 µs to encode per node. That
+  is the ~1 ms a round the GPU waits for the CPU, and it is what made prebuilding rounds
+  CPU-bound. Options: our own `Primitive` holding a compiled pipeline (MLX's device API), or
+  MTPLX's route, recording a step's launches and replaying them.
+- **Drafter vocabulary passes** (~1.2 ms a round): fuse the Markov bias product with its
+  argmax, and score the base head and the bias in one kernel per guess.
+- **Expert down** (~440 GB/s against gate/up's ~570) and the glue around the experts:
+  router + plan, activation + down, combine. Each is under ~1 ms a verify.
 
 ### Adding a kernel
 

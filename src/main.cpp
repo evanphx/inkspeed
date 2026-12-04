@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <string>
 #include <unordered_set>
 
 #include "draft.h"
+#include "mlx/primitives.h"
 #include "mlx/scheduler.h"
 #include "model.h"
 #include "gputime.h"
@@ -464,13 +466,16 @@ static int cmd_profile(const std::string& pack, int steps, int width) {
     if (i == 0) {  // count graph nodes once
       std::vector<mx::array> stack{nxt};
       std::unordered_set<std::uintptr_t> seen;
+      std::map<std::string, int> kinds;
       while (!stack.empty()) {
         auto a = stack.back();
         stack.pop_back();
         if (!a.has_primitive() || !seen.insert(a.id()).second) continue;
+        if (std::getenv("INKSPEED_NODES")) kinds[a.primitive().name()]++;
         for (auto& in : a.inputs()) stack.push_back(in);
       }
       nodes = seen.size();
+      for (auto& [k, n] : kinds) fprintf(stderr, "  [nodes] %-28s %5d\n", k.c_str(), n);
     }
     std::clock_t c0 = std::clock();
     mx::eval(nxt);

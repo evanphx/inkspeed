@@ -685,8 +685,9 @@ void Model::commit(Cache& cache, int kept, int total) const {
       st.kv.trim(total - kept);
       for (int s = 0; s < 4; ++s) {
         if (!st.tape[s]) throw std::runtime_error("commit without a taped forward");
-        // conv state after `kept` rows = history[:, kept : kept + K - 1]
-        st.conv[s] = mx::take(*st.tape[s], mx::arange(kept, kept + K - 1, mx::int32), 1);
+        // conv state after `kept` rows = history[:, kept : kept + K - 1] (a view: no kernel)
+        auto& h = *st.tape[s];
+        st.conv[s] = mx::slice(h, {0, kept, 0}, {h.shape(0), kept + K - 1, h.shape(2)});
       }
     }
     for (auto& t : st.tape) t.reset();
