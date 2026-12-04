@@ -26,6 +26,18 @@ struct Weight {
 // y = x @ W.T  (quantized_matmul for affine weights)
 mx::array linear(const mx::array& x, const Weight& W);
 
+// 8-bit affine weights (group 64) repacked for the simdgroup matrix units: per (8-row tile,
+// 64-wide step) each lane's 16 bytes are exactly the B-fragment elements it holds, so a lane
+// loads 16 bytes and dequantizes straight into registers (src/fast.cpp).
+struct MmaWeight {
+  mx::array q = mx::array(0);   // uint32 [N/8, K/64, 32 lanes, 4 words]
+  mx::array sb = mx::array(0);  // float32 [N/8, K/64, 8 rows, 2] (scale, bias)
+  int N = 0, K = 0;
+};
+MmaWeight mma_pack(const Weight& w);
+// y[.., N] = x[.., K] . W^T for up to 8 rows
+mx::array mma_matmul(const mx::array& h, const MmaWeight& w, mx::Dtype out_t);
+
 struct Checkpoint {
   json config;                // config.json
   json text;                  // config["text_config"]

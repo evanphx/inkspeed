@@ -12,6 +12,14 @@ namespace inkling {
 static mx::array f32(const mx::array& a) { return mx::astype(a, mx::float32); }
 static mx::array lin(const mx::array& x, const mx::array& w) { return mx::matmul(x, mx::transpose(w)); }
 
+// The blocks' linears: 8-bit weights through the matrix-unit product for <= 8 rows (MLX's
+// quantized_matmul is slower than its bf16 matmul at 8 rows), else MLX.
+static mx::array dlin(const mx::array& x, const Drafter::BlockRef& b, const std::string& k) {
+  const auto* p = b.P(k);
+  if (p && x.size() / x.shape(-1) <= 8) return mma_matmul(x, *p, x.dtype());
+  return linear(x, b.L(k));
+}
+
 Drafter::Drafter(std::unordered_map<std::string, mx::array> w, const json& mc, const Model& target)
     : target_(target) {
   auto take = [&](const std::string& k) {
@@ -61,10 +69,39 @@ Drafter::Drafter(std::unordered_map<std::string, mx::array> w, const json& mc, c
   }
   if (!w.empty()) throw std::runtime_error("unknown draft tensor: " + w.begin()->first);
 
+  // The blocks' linear layers are bf16 on disk (~495 MB read a round). Drafts only steer
+  // acceptance (the target verifies every guess), so they may be quantized:
+  // INKSPEED_DRAFT_BITS=8 (default), 4, or 16 (bf16).
+  static int dbits = std::getenv("INKSPEED_DRAFT_BITS") ? std::atoi(std::getenv("INKSPEED_DRAFT_BITS")) : 8;
+  for (auto& b : blocks_)
+    for (auto& [k, a] : b.w) {
+      if (k.size() < 11 || k.compare(k.size() - 11, 11, "proj.weight") != 0) continue;
+      Weight W;
+      if (dbits == 4 || dbits == 8) {
+        auto q = mx::quantize(a, 64, dbits);
+        W.w = q[0], W.scales = q[1], W.biases = q[2], W.bits = dbits, W.group_size = 64;
+      } else {
+        W.w = a;
+      }
+      b.lw.emplace(k, W);
+      static bool mma = !(std::getenv("INKSPEED_DRAFT_MMA") && std::string(std::getenv("INKSPEED_DRAFT_MMA")) == "0");
+      if (mma && dbits == 8 && a.shape(0) % 8 == 0 && a.shape(1) % 64 == 0) {
+        mx::eval(W.w, *W.scales, *W.biases);
+        b.mw.emplace(k, mma_pack(W));
+      }
+    }
   // Materialize (see Model: lazy loads must not leak into compiled graphs) and fold the head.
   std::vector<mx::array> all{blend_, mask_, output_norm_};
-  for (auto& b : blocks_)
-    for (auto& [k, a] : b.w) all.push_back(a);
+  for (auto& b : blocks_) {
+    for (auto& [k, W] : b.lw) {
+      all.push_back(W.w);
+      if (W.affine()) all.push_back(*W.scales), all.push_back(*W.biases);
+    }
+    for (auto it = b.w.begin(); it != b.w.end();) {  // quantized originals are not kept
+      if (b.lw.count(it->first) && b.lw.at(it->first).affine()) it = b.w.erase(it);
+      else all.push_back(it->second), ++it;
+    }
+  }
   for (auto& [k, a] : markov_) all.push_back(a);
   mx::eval(all);
   build_fold();
@@ -130,7 +167,7 @@ mx::array Drafter::mix(const std::vector<mx::array>& features, int row, const mx
 }
 
 mx::array Drafter::heads(const Block& b, const mx::array& x, const std::string& name) const {
-  auto p = lin(x, b["self_attn." + name + "_proj.weight"]);
+  auto p = dlin(x, b, "self_attn." + name + "_proj.weight");
   return mx::transpose(mx::reshape(p, {x.shape(0), x.shape(1), -1, head_dim_}), {0, 2, 1, 3});
 }
 
@@ -226,14 +263,14 @@ std::pair<mx::array, mx::array> Drafter::block_forward(const Block& b, const mx:
   auto out = mx::fast::scaled_dot_product_attention(
       q, mx::concatenate({key, k}, 2), mx::concatenate({value, heads(b, x, "v")}, 2),
       std::pow(static_cast<float>(head_dim_), -0.5f), pend ? "array" : "", mask);
-  auto attn = lin(mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {x.shape(0), x.shape(1), -1}),
-                  b["self_attn.o_proj.weight"]);
+  auto attn = dlin(mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {x.shape(0), x.shape(1), -1}),
+                   b, "self_attn.o_proj.weight");
   summed = mx::add(f32(mx::astype(summed, dtype)), f32(attn));
   auto h = mx::astype(mx::fast::rms_norm(summed, b["post_attention_layernorm.weight"], eps_), dtype);
-  auto gate = f32(lin(h, b["mlp.gate_proj.weight"]));
-  auto up = f32(lin(h, b["mlp.up_proj.weight"]));
+  auto gate = f32(dlin(h, b, "mlp.gate_proj.weight"));
+  auto up = f32(dlin(h, b, "mlp.up_proj.weight"));
   auto silu = mx::multiply(gate, mx::sigmoid(gate));
-  auto mlp = lin(mx::astype(mx::multiply(silu, up), dtype), b["mlp.down_proj.weight"]);
+  auto mlp = dlin(mx::astype(mx::multiply(silu, up), dtype), b, "mlp.down_proj.weight");
   return {mlp, mx::astype(summed, dtype)};
 }
 

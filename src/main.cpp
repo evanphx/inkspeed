@@ -610,6 +610,40 @@ int main(int argc, char** argv) {
   std::string pack = pack_default();
   if (const char* p = std::getenv("INKSPEED_PACK")) pack = p;
   try {
+    if (cmd == "mmatest") {  // fast_qmm_mma vs MLX quantized_matmul: error and GPU time
+      for (int bits : {8})
+        for (auto [N, K] : std::vector<std::pair<int, int>>{{9216, 2304}, {2304, 9216}, {3072, 2304}, {1024, 2304}})
+          for (int M : {8, 4, 1}) {
+            auto wf = mx::multiply(mx::random::normal({N, K}), mx::array(0.02f));
+            auto q = mx::quantize(mx::astype(wf, mx::bfloat16), 64, bits);
+            inkling::Weight W;
+            W.w = q[0], W.scales = q[1], W.biases = q[2], W.bits = bits, W.group_size = 64;
+            auto x = mx::astype(mx::random::normal({1, M, K}), mx::bfloat16);
+            mx::eval(W.w, *W.scales, *W.biases, x);
+            auto Wp = inkling::mma_pack(W);
+            auto ref = mx::quantized_matmul(x, W.w, *W.scales, W.biases, true, 64, bits, "affine");
+            auto got = inkling::mma_matmul(x, Wp, mx::bfloat16);
+            auto err = mx::max(mx::abs(mx::subtract(mx::astype(ref, mx::float32), mx::astype(got, mx::float32))));
+            auto mag = mx::max(mx::abs(mx::astype(ref, mx::float32)));
+            mx::eval(err, mag);
+            auto time = [&](auto f) {
+              mx::array y = f();
+              mx::eval(y);
+              auto t0 = clk::now();
+              for (int i = 0; i < 50; ++i) {  // dependent chain so copies don't overlap
+                y = f();
+                mx::eval(y);
+              }
+              return 1e6 * secs(t0, clk::now()) / 50;
+            };
+            double tm = time([&] { return mx::quantized_matmul(x, W.w, *W.scales, W.biases, true, 64, bits, "affine"); });
+            double to = time([&] { return inkling::mma_matmul(x, Wp, mx::bfloat16); });
+            double mb = (W.w.nbytes() + W.scales->nbytes() + W.biases->nbytes()) / 1e6;
+            printf("bits %d N %5d K %5d M %d | max err %.4f of %.3f | mlx %7.1f us | mma %7.1f us (%.0f GB/s incl. sync)\n",
+                   bits, N, K, M, err.item<float>(), mag.item<float>(), tm, to, mb / to * 1e3);
+          }
+      return 0;
+    }
     if (cmd == "golden") return cmd_golden(pack, args.empty() ? "golden/golden.safetensors" : args[0]);
     if (cmd == "ebench") return cmd_ebench(pack, args.empty() ? 1 : std::stoi(args[0]));
     if (cmd == "checkspec") return cmd_checkspec(pack);

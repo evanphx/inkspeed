@@ -2669,6 +2669,123 @@ mx::array fast_qmv(const mx::array& h, const Weight& w, int n_out, float cap, mx
            {tgs * 32 * S, 1, 1}, {32 * S, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
+// Quantized product for up to 8 rows on the simdgroup matrix units: out[M, N] = x[M, K] . W^T
+// with 8-bit affine weights repacked by mma_pack. An 8x8 fragment's lane holds elements
+// (row fm, cols fn, fn + 1) with qid = lane / 4, fm = (qid & 4) + (lane / 2) % 4,
+// fn = (qid & 2) * 2 + (lane % 2) * 2 (MLX steel's BaseMMAFrag). For B = W^T (rows k, cols n),
+// the 8 sub-steps of a 64-wide step need, per lane, W[fn + e][8 q + fm] for q < 8, e < 2: those
+// 16 bytes are stored together. One threadgroup per CT tiles of 8 columns; its SPLIT simdgroups
+// take slices of K and their accumulators are summed at the end.
+namespace {
+inline int mma_fm(int l) { return ((l / 4) & 4) + (l / 2) % 4; }
+inline int mma_fn(int l) { return ((l / 4) & 2) * 2 + (l % 2) * 2; }
+}  // namespace
+
+MmaWeight mma_pack(const Weight& w) {
+  if (!w.affine() || w.bits != 8 || w.group_size != 64) throw std::runtime_error("mma_pack: 8-bit g64 only");
+  int N = w.w.shape(0), K = w.w.shape(1) * 4, S = K / 64;
+  if (N % 8 || K % 64) throw std::runtime_error("mma_pack shape");
+  std::vector<int32_t> idx(static_cast<size_t>(N) * K);
+  size_t pos = 0;
+  for (int t = 0; t < N / 8; ++t)
+    for (int st = 0; st < S; ++st)
+      for (int l = 0; l < 32; ++l)
+        for (int jb = 0; jb < 16; ++jb) {
+          int n = t * 8 + mma_fn(l) + (jb & 1), k = st * 64 + (jb >> 1) * 8 + mma_fm(l);
+          idx[pos++] = n * K + k;
+        }
+  auto bytes = mx::reshape(mx::view(w.w, mx::uint8), {-1});
+  auto packed = mx::take(bytes, mx::array(idx.data(), {static_cast<int>(idx.size())}, mx::int32));
+  MmaWeight m;
+  m.N = N, m.K = K;
+  m.q = mx::reshape(mx::view(packed, mx::uint32), {N / 8, S, 32, 4});
+  auto sb = mx::stack({mx::astype(*w.scales, mx::float32), mx::astype(*w.biases, mx::float32)}, -1);  // [N, S, 2]
+  m.sb = mx::contiguous(mx::transpose(mx::reshape(sb, {N / 8, 8, S, 2}), {0, 2, 1, 3}));
+  mx::eval(m.q, m.sb);
+  return m;
+}
+
+mx::array mma_matmul(const mx::array& h, const MmaWeight& w, mx::Dtype out_t) {
+  int K = h.shape(-1), N = w.N;
+  int M = static_cast<int>(h.size() / K);
+  if (K != w.K || M > 8) throw std::runtime_error("mma_matmul shape");
+  static int CT0 = std::getenv("INKSPEED_MMA_CT") ? std::atoi(std::getenv("INKSPEED_MMA_CT")) : 1;
+  static int target = std::getenv("INKSPEED_MMA_STEPS") ? std::atoi(std::getenv("INKSPEED_MMA_STEPS")) : 9;
+  int ct = CT0;
+  while (ct > 1 && (N / 8) % ct) ct /= 2;
+  int steps = K / 64, split = 1;
+  for (int c = 1; c <= 32; ++c)
+    if (steps % c == 0 && steps / c >= target && c * ct <= 16) split = c;
+  std::string key = "mmap_" + std::to_string(split) + "_" + std::to_string(ct) +
+                    (out_t == mx::float32 ? "f" : "b");
+  auto& k = kernel_cache(key, [&] {
+    std::ostringstream src;
+    src << "constexpr int SPLIT = " << split << ", CT = " << ct << ";\n"
+        << "typedef " << (out_t == mx::float32 ? "float" : "bfloat16_t") << " ot;\n" << R"(
+  const int K = x_shape[1], N = n_out[0], M = n_out[1], S = K / 64, STEPS = S / SPLIT;
+  uint tile = threadgroup_position_in_grid.x;
+  uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+  const int qid = int(lane) / 4, fm = (qid & 4) + (int(lane) / 2) % 4, fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+  threadgroup float O[SPLIT][CT][64];
+  simdgroup_float8x8 acc[CT];
+  for (int c = 0; c < CT; ++c) acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const int s_first = int(sg) * STEPS;
+  const device uint4* q4 = (const device uint4*)wq;
+  const device float2* sb2 = (const device float2*)sb;
+  uint4 qn[CT];
+  float2 an[CT], bn[CT];
+  for (int c = 0; c < CT; ++c) {
+    int t = int(tile) * CT + c, b = t * S + s_first;
+    qn[c] = q4[b * 32 + lane];
+    an[c] = sb2[b * 8 + fn];
+    bn[c] = sb2[b * 8 + fn + 1];
+  }
+  for (int st = 0; st < STEPS; ++st) {
+    const int s = s_first + st;
+    uint4 q[CT];
+    float2 a0[CT], a1[CT];
+    for (int c = 0; c < CT; ++c) { q[c] = qn[c]; a0[c] = an[c]; a1[c] = bn[c]; }
+    if (st + 1 < STEPS)
+      for (int c = 0; c < CT; ++c) {
+        int b = (int(tile) * CT + c) * S + s + 1;
+        qn[c] = q4[b * 32 + lane];
+        an[c] = sb2[b * 8 + fn];
+        bn[c] = sb2[b * 8 + fn + 1];
+      }
+    for (int q8 = 0; q8 < 8; ++q8) {
+      simdgroup_float8x8 A;
+      simdgroup_load(A, x + s * 64 + q8 * 8, K);
+      for (int c = 0; c < CT; ++c) {
+        uint word = q[c][q8 / 2];
+        uint sh = (q8 % 2) * 16;
+        simdgroup_float8x8 Bm;
+        Bm.thread_elements()[0] = float((word >> sh) & 255u) * a0[c].x + a0[c].y;
+        Bm.thread_elements()[1] = float((word >> (sh + 8)) & 255u) * a1[c].x + a1[c].y;
+        simdgroup_multiply_accumulate(acc[c], A, Bm, acc[c]);
+      }
+    }
+  }
+  for (int c = 0; c < CT; ++c) simdgroup_store(acc[c], O[sg][c], 8);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = int(sg * 32 + lane); i < 64 * CT; i += 32 * SPLIT) {
+    int c = i / 64, e = i % 64;
+    float v = 0;
+    for (int s2 = 0; s2 < SPLIT; ++s2) v += O[s2][c][e];
+    int m = e / 8, col = e % 8;
+    if (m < M) out[m * N + (int(tile) * CT + c) * 8 + col] = ot(v);
+  }
+)";
+    return mx::fast::metal_kernel("inkspeed_" + key, {"x", "wq", "sb", "n_out"}, {"out"}, src.str());
+  });
+  auto x = mx::astype(mx::reshape(h, {M, K}), mx::float32);
+  if (M < 8) x = mx::pad(x, {{0, 8 - M}, {0, 0}});
+  auto shape = h.shape();
+  shape.back() = N;
+  auto o = k({x, w.q, w.sb, mx::array({N, M})}, {{M, N}}, {out_t},
+             {(N / (8 * ct)) * 32 * split, 1, 1}, {32 * split, 1, 1}, {}, std::nullopt, false, {})[0];
+  return mx::reshape(o, shape);
+}
+
 // Output head for 1-8 rows: logits = cap * tanh(unembed(x) / cap), float32.
 mx::array fast_head(const mx::array& h, const Weight& w, int vocab, float cap) {
   return fast_qmv(mx::astype(mx::astype(h, w.dtype()), mx::float32), w, vocab, cap, mx::float32,

@@ -36,12 +36,19 @@ class Drafter {
   void settle(DraftCache& cache, int kept) const;
   int block_size() const { return width_; }
 
- private:
+ public:
   struct Block {
     std::unordered_map<std::string, mx::array> w;
     bool sliding;
+    std::unordered_map<std::string, Weight> lw;  // linear layers (INKSPEED_DRAFT_BITS)
+    std::unordered_map<std::string, MmaWeight> mw;  // the same, packed for mma_matmul (8-bit)
     const mx::array& operator[](const std::string& k) const { return w.at(k); }
-  };
+    const Weight& L(const std::string& k) const { return lw.at(k); }
+    const MmaWeight* P(const std::string& k) const { auto it = mw.find(k); return it == mw.end() ? nullptr : &it->second; }
+  };  using BlockRef = Block;
+
+ private:
+
   mx::array mix(const std::vector<mx::array>& features, int row, const mx::array& weight) const;
   mx::array heads(const Block& b, const mx::array& x, const std::string& name) const;
   mx::array rotate(const mx::array& x, int pos) const;

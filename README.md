@@ -47,6 +47,8 @@ Environment knobs:
 | `INKSPEED_FOLD_BITS=8\|4\|16` | drafter's folded Markov table: 8-bit (default), 4-bit or bf16 |
 | `INKSPEED_TREESTATS=1` | `speculate`: rank of the target's token in the drafter's scores at the first rejection |
 | `INKSPEED_NORM_NT`, `INKSPEED_ACT_NT`, `INKSPEED_READ_P_NT` | threads per row for the norm (768), activation (576) and message read (768) |
+| `INKSPEED_DRAFT_BITS=8\|4\|16`, `INKSPEED_DRAFT_MMA=0` | drafter block weights (8-bit through the matrix-unit product by default) |
+| `INKSPEED_MMA_CT`, `INKSPEED_MMA_STEPS` | matrix-unit product: column tiles a simdgroup (1), 64-wide K steps a simdgroup (~9) |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
@@ -351,6 +353,24 @@ the code benchmark's text (170 -> 179 rounds), so its tok/s held while rounds go
 The projections at 4 rows (~300 GB/s) didn't respond to layout: the same input re-read limit
 as the drafter (see below).
 
+### Matrix-unit product for the drafter (`mma_matmul`)
+
+The drafter's blocks run 8 rows through bf16 linears (~495 MB a round). 8-bit only pays with a
+kernel that is fast at 8 rows, and two straightforward versions weren't:
+- **Dequantize into a threadgroup tile, then `simdgroup_load` + MMA**: ~340-375 GB/s, no faster
+  than bf16. Every weight goes through threadgroup memory twice (store, matrix load). And with
+  one 8-column tile per simdgroup the x reloads cost more than the weights (fixed by split-K,
+  not by sharing x across 4 tiles, which was slower).
+- **Repacked weights** (`mma_pack`): per (8-row tile, 64-wide step) the 16 bytes a lane needs
+  for its B-fragment elements are stored together. An 8x8 fragment's lane holds (row
+  ((l/4)&4) + (l/2)%4, cols ((l/4)&2)*2 + (l%2)*2 and +1), as MLX's steel `BaseMMAFrag`. So a
+  lane loads 16 bytes and dequantizes straight into `thread_elements()`: no threadgroup memory
+  and no barriers in the loop. Split-K: ~9 steps a simdgroup, summed at the end. One column tile
+  a simdgroup beat 2 and 4.
+
+Per drafter block: gate+up 137 -> 87 µs (~490 GB/s of 8-bit), down 99 -> 68, attention + out
+180 -> 161. Acceptance and rounds are identical to bf16, and speculation is +1-2%.
+
 ## What to try next
 
 - **Launch replay** (MTPLX's route): record a step's launches once and replay them. With
@@ -359,8 +379,9 @@ as the drafter (see below).
 - **Shorter serial paths in the small kernels**: the reads (13-28 µs), plan (13), activation
   (19), attention reduce (6-10) and controller kernels (9-13) are latency-bound. Find their
   serial chains (barriers, loops over rows, top-8 rounds) rather than fusing launches.
-- **An 8-row quantized product on the simdgroup matrix units**, for the drafter blocks with
-  8-bit weights (~1.0 -> ~0.4 ms a round) and maybe the output head (4-bit, ~390 GB/s now).
+- **The matrix-unit product for the target's 4-bit products at 2-8 rows**: the projections
+  (~300 GB/s at 4 rows), the output projection and the output head (~410 GB/s). That needs a
+  4-bit packing (8 bytes a lane a step).
 - **Drafter per-guess chain**: the Markov pass is ~15 small dependent ops per guess (gather,
   small product, gates, the vocabulary product, add, argmax); one kernel per guess would cut most
   of ~0.5 ms.
