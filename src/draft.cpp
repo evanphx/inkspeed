@@ -1,5 +1,7 @@
 #include "draft.h"
 
+#include "gputime.h"
+
 #include <cmath>
 #include <stdexcept>
 
@@ -185,9 +187,10 @@ mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count
     residual = nr;
   }
   h = mx::astype(mx::fast::rms_norm(mx::add(f32(h), f32(*residual)), output_norm_, eps_), dtype);
-  h = mx::slice(h, {0, 1, 0}, {1, count + 1, D});
-  auto base = mx::slice(linear(h, target_.unembed()), {0, 0, 0},
-                        {1, count, target_.config().vocab});
+  h = gputime::mark(mx::slice(h, {0, 1, 0}, {1, count + 1, D}), "d1.blocks");
+  auto base = gputime::mark(mx::slice(linear(h, target_.unembed()), {0, 0, 0},
+                                      {1, count, target_.config().vocab}),
+                            "d2.base_head");
 
   auto weights = f32(markov_.at("rnn_proj.weight"));  // [3r, 2r + 2D]
   int r = rank_;
@@ -218,7 +221,7 @@ mx::array Drafter::propose(const mx::array& anchor, DraftCache& cache, int count
     prev = mx::astype(mx::argmax(scores, -1), mx::int32);
     guesses.push_back(prev);
   }
-  return mx::concatenate(guesses, 0);
+  return gputime::mark(mx::concatenate(guesses, 0), "d3.markov");
 }
 
 }  // namespace inkling

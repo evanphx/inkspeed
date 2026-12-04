@@ -507,19 +507,22 @@ Kernel make_post2(bool sliding) {
     float o = rbf((cur + ws) / DIV);
     float a5[1] = {o * o};
     tg_sum<1>(a5, scratch, sg, lane, 4);
+    // the row goes straight into the visit's KV cache at row prm[4] + r (capacity prm[5])
+    const int wrow = prm[4] + int(r), cap = prm[5];
     if (!isv) {
       float f = min(1.0f, QCLIP / (sqrt(a5[0]) + 1e-6f));
-      ko[(kh * W + r) * 128 + c] = bfloat16_t(o * f);
+      ((device bfloat16_t*)kcache)[(kh * cap + wrow) * 128 + c] = bfloat16_t(o * f);
     } else {
       float iv = metal::precise::rsqrt(a5[0] / 128 + EPS);
-      vo[(kh * W + r) * 128 + c] = bfloat16_t(o * iv);
+      ((device bfloat16_t*)vcache)[(kh * cap + wrow) * 128 + c] = bfloat16_t(o * iv);
     }
   }
 )";
   std::vector<std::string> in{"qs",  "ks",    "vs", "qin",  "qsc",  "rsc",   "basis", "sinkw",
-                              "kw",  "vw",    "kdyn", "vdyn", "kprev", "vprev", "tau",  "prm"};
-  return mx::fast::metal_kernel(std::string("inkspeed_post2_") + (sliding ? "s" : "g"), in,
-                                {"qo", "prof", "sk", "ko", "vo", "kh_", "vh"}, src.str(), kCommon);
+                              "kw",  "vw",    "kdyn", "vdyn", "kprev", "vprev", "tau",  "prm",
+                              "kcache", "vcache"};
+  return mx::fast::metal_kernel(std::string("inkspeed_post3_") + (sliding ? "s" : "g"), in,
+                                {"qo", "prof", "sk", "kh_", "vh"}, src.str(), kCommon);
 }
 
 Kernel make_attn(bool sliding) {
@@ -2023,34 +2026,24 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     }
     tau = mx::array(t.data(), {W}, mx::float32);
   }
-  auto prm = mx::array({qoff, roff, koff, voff});
-  auto& post = kernel_cache(sliding_ ? "post2_s" : "post2_g", [&] { return make_post2(sliding_); });
+  // 4. KV rows: post writes them into the cache buffers directly (rows [len, len + W))
+  st.kv.reserve(W, {1, NKV, W, HD}, mx::bfloat16);
+  auto prm = mx::array({qoff, roff, koff, voff, st.kv.len, static_cast<int>(st.kv.k->shape(2))});
+  auto& post = kernel_cache(sliding_ ? "post3_s" : "post3_g", [&] { return make_post2(sliding_); });
   std::vector<mx::array> post_in{qs, ks, vs, qin, q_scale_, r_scale_, rel_basis_, sink_.w, F.convw[0],
                   F.convw[1], sliding_ ? dummy : F.kdyn, sliding_ ? dummy : F.vdyn,  // (unused when sliding)
-                  state(0, KVW), state(1, KVW), tau, prm};
-  auto post_call = [&] {
-    return post(kbench.dep(post_in), {{1, NH, W, HD}, {W, NH, EXT}, {W, NH}, {1, NKV, W, HD}, {1, NKV, W, HD},
-                  {1, 3 + W, KVW}, {1, 3 + W, KVW}},
-                 {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16,
-                  mx::float32, mx::float32},
+                  state(0, KVW), state(1, KVW), tau, prm, *st.kv.k, *st.kv.v};
+  auto po = post(post_in, {{1, NH, W, HD}, {W, NH, EXT}, {W, NH}, {1, 3 + W, KVW}, {1, 3 + W, KVW}},
+                 {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::float32, mx::float32},
                  {88 * 128, W, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
-  };
-  auto po = ablate("post") ? std::vector<mx::array>{mx::zeros({1, NH, W, HD}, mx::bfloat16),
-                                                    mx::zeros({W, NH, EXT}, mx::bfloat16),
-                                                    mx::zeros({W, NH}, mx::bfloat16),
-                                                    mx::zeros({1, NKV, W, HD}, mx::bfloat16),
-                                                    mx::zeros({1, NKV, W, HD}, mx::bfloat16),
-                                                    mx::zeros({1, 3 + W, KVW}, mx::float32),
-                                                    mx::zeros({1, 3 + W, KVW}, mx::float32)}
-                           : post_call();
   po[0] = gputime::mark(po[0], "3.post");
-  kbench.run("post." + kind, post_call);
+  st.kv.advance(W);
 
-  // 4. KV append in place, 5. attention
-  if (!ablate("kv")) st.kv.append(po[3], po[4]);
-  else if (!st.kv.k) st.kv.append(po[3], po[4]);
+  // 5. attention (reads the cache buffers; ordered after post through qo / profiles)
   int start = st.kv.read_start(W), len = st.kv.len, nkeys = len - start;
-  int S = std::max(1, std::min(32, (nkeys + 127) / 128)), chunk = (nkeys + S - 1) / S;
+  static int kchunk = std::getenv("INKSPEED_ATTN_CHUNK") ? std::atoi(std::getenv("INKSPEED_ATTN_CHUNK")) : 32;
+  static int kmaxs = std::getenv("INKSPEED_ATTN_MAXS") ? std::atoi(std::getenv("INKSPEED_ATTN_MAXS")) : 64;
+  int S = std::max(1, std::min(kmaxs, (nkeys + kchunk - 1) / kchunk)), chunk = (nkeys + S - 1) / S;
   auto& attn = kernel_cache(sliding_ ? "attn_s" : "attn_g", [&] { return make_attn(sliding_); });
   std::vector<mx::array> attn_in{po[0], *st.kv.k, *st.kv.v, po[1],
                                  mx::array({start, len, chunk, S})};
@@ -2063,7 +2056,7 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
                                                     mx::zeros({W, NH, S}, mx::float32),
                                                     mx::zeros({W, NH, S}, mx::float32)}
                            : attn_call();
-  ap[0] = gputime::mark(ap[0], "4.kv+attn");
+  ap[0] = gputime::mark(ap[0], "4.attn");
   kbench.run("attn." + kind, attn_call);
   auto& red = kernel_cache("attn_reduce", [] { return make_attn_reduce(); });
   std::vector<mx::array> red_in{ap[0], ap[1], ap[2], po[2], qs, mx::array({S, goff})};
@@ -2342,14 +2335,14 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   auto last3 = [&](const mx::array& h) {
     return mx::slice(h, {0, W, 0}, {1, W + 3, h.shape(2)});
   };
-  st.conv[0] = last3(po[5]);
-  st.conv[1] = last3(po[6]);
+  st.conv[0] = last3(po[3]);
+  st.conv[1] = last3(po[4]);
   st.conv[2] = last3(tail_extra[1]);
   st.conv[3] = last3(cb[1]);
   for (auto& t : st.tape) t.reset();
   if (tape) {
-    st.tape[0] = po[5];
-    st.tape[1] = po[6];
+    st.tape[0] = po[3];
+    st.tape[1] = po[4];
     st.tape[2] = tail_extra[1];
     st.tape[3] = cb[1];
   }

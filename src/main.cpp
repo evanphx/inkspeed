@@ -234,22 +234,38 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
   };
   emit(anchor.item<int>());
   static bool timing = std::getenv("INKSPEED_TIMING") != nullptr;
-  double t_draft = 0, t_verify = 0, t_commit = 0;
+  double t_draft = 0, t_verify = 0, t_commit = 0, round_wall = 0;
+  auto r_prev = clk::now();
+  static bool phases = std::getenv("INKSPEED_PHASES") != nullptr;
+  double ph[6] = {0, 0, 0, 0, 0, 0};
+  auto pclk = clk::now();
+  auto lap = [&](int i) {
+    auto n = clk::now();
+    if (phases && rounds >= 5) ph[i] += secs(pclk, n);
+    pclk = n;
+  };
   while (!done) {
+    lap(5);  // [5] emit + commit + observe graph (CPU)
     auto r0 = clk::now();
+    if (inkling::gputime::on()) anchor = inkling::gputime::mark(anchor, "0.commit+observe");
     auto guesses = drafter.propose(anchor, dcache, depth);
     // Start the GPU on commit/observe/draft now; the CPU builds the verify graph meanwhile.
+    lap(0);  // [0] draft graph build
     if (timing) mx::eval(guesses);
     else mx::async_eval(guesses);
+    lap(1);  // [1] draft encode
     auto r1 = clk::now();
     auto block = mx::reshape(mx::concatenate({anchor, guesses}, 0), {1, depth + 1});
     auto v = m.forward(block, cache, /*capture=*/true, /*tape=*/true);
-    auto logits = mx::squeeze(m.head(v.hidden), 0);  // [depth+1, V]
+    auto logits = mx::squeeze(
+        inkling::gputime::mark(m.head(inkling::gputime::mark(v.hidden, "9.final")), "9.head"), 0);
     std::vector<int> g(depth), choice(depth + 1);
     int keep = 0;  // accepted guesses
     if (temp <= 0) {
       auto target = mx::astype(mx::argmax(logits, -1), mx::int32);
+      lap(2);  // [2] verify graph build
       mx::eval(guesses, target);
+      lap(3);  // [3] verify encode + wait for GPU
       auto gp = guesses.data<int>();
       auto tp = target.data<int>();
       for (int i = 0; i < depth; ++i) g[i] = gp[i];
@@ -276,6 +292,12 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
       choice[keep] = mx::astype(next, mx::int32).item<int>();
     }
     auto r2 = clk::now();
+    if (inkling::gputime::on()) {
+      if (rounds == 5) inkling::gputime::reset(), round_wall = 0;
+      inkling::gputime::step_done();
+      round_wall += secs(r_prev, r2);
+    }
+    r_prev = r2;
     ++rounds;
     drafted += depth;
     accepted += keep;
@@ -295,6 +317,17 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
       t_verify += secs(r1, r2);
       t_commit += secs(r2, clk::now());
     }
+  }
+  if (phases) {
+    int n = rounds - 5;
+    fprintf(stderr, "\n[phases] per round (ms): draft build %.2f | draft encode %.2f | verify build %.2f | "
+            "verify encode+wait %.2f | accept+emit+commit+observe build %.2f | total %.2f\n",
+            1e3 * ph[0] / n, 1e3 * ph[1] / n, 1e3 * ph[2] / n, 1e3 * ph[3] / n,
+            1e3 * (ph[4] + ph[5]) / n, 1e3 * (ph[0] + ph[1] + ph[2] + ph[3] + ph[4] + ph[5]) / n);
+  }
+  if (inkling::gputime::on()) {
+    inkling::gputime::report();
+    fprintf(stderr, "  wall per round (excluding first 5): %.2f ms\n", 1e3 * round_wall / (rounds - 6));
   }
   if (timing)
     fprintf(stderr, "\n[timing] per round: draft %.2f ms | verify %.2f ms | commit+observe %.2f ms\n",

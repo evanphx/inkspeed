@@ -37,6 +37,10 @@ struct KVState {
   std::pair<mx::array, mx::array> update(const mx::array& k_new, const mx::array& v_new);
   // Append rows only (fast path); afterwards rows [read_start(S), len) are the keys to read.
   void append(const mx::array& k_new, const mx::array& v_new);
+  // Make room for S more rows (compacting or growing the buffers as append would); the fast
+  // path then writes rows [len, len + S) itself and calls advance(S).
+  void reserve(int S, const mx::Shape& rows_shape, mx::Dtype dtype);
+  void advance(int S) { len += S; offset += S; }
   int read_start(int new_rows) const {
     return sliding ? std::max(0, len - new_rows - (window - 1)) : 0;
   }

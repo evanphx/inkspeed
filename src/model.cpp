@@ -116,6 +116,29 @@ bool Config::sliding(int layer) const {
 // ---------------------------------------------------------------------------------------------
 // KV state
 
+void KVState::reserve(int S, const mx::Shape& rows_shape, mx::Dtype dtype) {
+  int cap = k ? k->shape(2) : 0;
+  if (len + S <= cap) return;
+  int keep = sliding ? std::min(len, window - 1) : len;
+  int step = sliding ? 256 : 1024;
+  int ncap = ((keep + S + step - 1) / step + (sliding ? 1 : 0)) * step;
+  auto shape = rows_shape;
+  shape[2] = ncap;
+  auto nk = mx::zeros(shape, dtype), nv = mx::zeros(shape, dtype);
+  if (keep) {
+    nk = mx::slice_update(nk, sl(*k, 2, len - keep, len), {0, 0, 0, 0},
+                          {shape[0], shape[1], keep, shape[3]});
+    nv = mx::slice_update(nv, sl(*v, 2, len - keep, len), {0, 0, 0, 0},
+                          {shape[0], shape[1], keep, shape[3]});
+  }
+  // The fast path writes into these buffers from a kernel: materialize them now so that MLX
+  // never sees them as lazy (or donatable) graph values afterwards.
+  mx::eval(nk, nv);
+  k = nk;
+  v = nv;
+  len = keep;
+}
+
 void KVState::append(const mx::array& kn, const mx::array& vn) {
   int S = kn.shape(2);
   int cap = k ? k->shape(2) : 0;
