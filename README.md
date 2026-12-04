@@ -371,6 +371,16 @@ kernel that is fast at 8 rows, and two straightforward versions weren't:
 Per drafter block: gate+up 137 -> 87 µs (~490 GB/s of 8-bit), down 99 -> 68, attention + out
 180 -> 161. Acceptance and rounds are identical to bf16, and speculation is +1-2%.
 
+The same kernel with a 4-bit packing (8 bytes a lane a step), measured on the target's 4-bit
+products at 4 rows, lost to what is there:
+- projections 37 -> 45 µs
+- output projection 19 -> 27 µs
+- head 582 -> 603 µs (550 with 4 tiles a simdgroup and 4 steps)
+
+Sharing each x fragment across 2-8 column tiles made it slower, not faster. So it isn't x
+traffic: at 4 bits a step carries only 256 bytes of weights per simdgroup against 8 MMAs and
+their loads. The matrix units pay off where they replace bf16 reads, not against 4-bit matvecs.
+
 ## What to try next
 
 - **Launch replay** (MTPLX's route): record a step's launches once and replay them. With
@@ -379,9 +389,9 @@ Per drafter block: gate+up 137 -> 87 µs (~490 GB/s of 8-bit), down 99 -> 68, at
 - **Shorter serial paths in the small kernels**: the reads (13-28 µs), plan (13), activation
   (19), attention reduce (6-10) and controller kernels (9-13) are latency-bound. Find their
   serial chains (barriers, loops over rows, top-8 rounds) rather than fusing launches.
-- **The matrix-unit product for the target's 4-bit products at 2-8 rows**: the projections
-  (~300 GB/s at 4 rows), the output projection and the output head (~410 GB/s). That needs a
-  4-bit packing (8 bytes a lane a step).
+- **Projections at 4 rows** (~300 GB/s): neither `fast_qmv` layouts nor the matrix units
+  helped. A matvec that holds more output rows per lane in registers, with half inputs, is
+  untried.
 - **Drafter per-guess chain**: the Markov pass is ~15 small dependent ops per guess (gather,
   small product, gates, the vocabulary product, add, argmax); one kernel per guess would cut most
   of ~0.5 ms.
