@@ -264,11 +264,20 @@ gate/up 115 -> 105 µs (553 -> 605 GB/s), and the verify step 20.9 -> 19.9 ms. I
 at 2, 3 and 5 rows too. In interleaved runs `speculate -d 3` on code went ~120 -> ~125.
 The old "~590 GB/s ceiling" (finding 9) was really a limit of the layout.
 
+- **Quantizing the drafter blocks** (bf16 on disk, ~495 MB read a round, ~1.0 ms of GPU).
+  Drafts only steer acceptance, so 8-bit is safe (acceptance unchanged), but nothing got
+  faster. MLX's `quantized_matmul` at 8 rows is slower than its bf16 matmul (gate/up 169 vs
+  157 µs a block), and so is our `fast_qmv` extended to 8 bits (234 µs). At 8 rows each
+  simdgroup re-reads all 8 input rows (up to 74 KB) to use 4 output rows of weights (4.6 KB),
+  and float32 or 16-byte-load variants were slower still. It needs a simdgroup-matrix kernel.
+
 ## What to try next
 
 - **Launch replay** (MTPLX's route): record a step's launches once and replay them, skipping
   MLX graph build and teardown. Light dispatch took the kernel-source cost out; what is left
   is MLX's own per-node cost.
+- **An 8-row quantized product on the simdgroup matrix units**, for the drafter blocks with
+  8-bit weights (~1.0 -> ~0.4 ms a round) and maybe the output head (4-bit, ~390 GB/s now).
 - **Drafter vocabulary passes** (~1.2 ms a round): fuse the Markov bias product with its
   argmax, and score the base head and the bias in one kernel per guess.
 - **Expert down** (~440 GB/s against gate/up's ~570) and the glue around the experts:
