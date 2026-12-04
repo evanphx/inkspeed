@@ -536,8 +536,9 @@ void collect(const Weight& w, std::vector<mx::array>& out) {
 void Layer::collect(std::vector<mx::array>& out) const {
   if (attn_query_) out.push_back(*attn_query_);
   out.insert(out.end(), {mlp_query_, ffn_norm_, q_scale_, r_scale_, rel_basis_, router_,
-                         router_bias_, gate_up_.codes, gate_up_.scales, gate_up_.outer,
-                         down_.codes, down_.scales, down_.outer});
+                         router_bias_, gate_up_.outer, down_.outer});
+  if (!expert_slots_requested())
+    out.insert(out.end(), {gate_up_.codes, gate_up_.scales, down_.codes, down_.scales});
   out.insert(out.end(), qkv_norm_.begin(), qkv_norm_.end());
   for (auto* w : {&q_, &k_, &v_, &r_, &sink_, &gate_, &out_}) inkling::collect(*w, out);
   for (auto& c : convs_) c.collect(out);
@@ -570,6 +571,12 @@ Model::Model(Checkpoint& ck) {
     throw std::runtime_error("unrecognized target tensor: " + ck.tensors.begin()->first);
   // Materialize every weight (and derived cast/view) now. Compiled functions capture weights as
   // constants; a still-lazy Load would be traced into the compiled graph and re-run every call.
+  // Low-memory mode: the expert tensors stay lazy (never read); an ExpertCache serves them.
+  if (int slots = expert_slots_requested()) {
+    experts_ = std::make_shared<ExpertCache>(ck.dir, cfg_.layers, slots,
+                                             layers_[0].expert_scale_dtype());
+    set_expert_cache(experts_.get());
+  }
   std::vector<mx::array> all{embed_norm_, final_norm_, final_query_, message_queries_};
   collect(embed_, all);
   collect(unembed_, all);
@@ -605,6 +612,31 @@ static bool fast_enabled() {
 
 ForwardOut Model::forward(const mx::array& ids, Cache& cache, bool capture, bool tape) const {
   if (cache.size() != visits_.size()) throw std::runtime_error("cache/visit mismatch");
+  static bool chunk = std::getenv("INKSPEED_CHUNK_PREFILL") != nullptr;  // (diagnostic)
+  if (experts_ || (chunk && fast_enabled())) {
+    // Low-memory mode: only the fused path serves experts from the cache, so prompts run as
+    // 8-row pieces of it (the reference path would read every expert).
+    if (!fast_enabled()) throw std::runtime_error("low-memory mode needs the fused path (INKSPEED_FAST)");
+    int T = ids.shape(1);
+    if (T > 8) {
+      if (tape) throw std::runtime_error("low-memory mode: taped forward over 8 rows");
+      std::vector<mx::array> hs;
+      std::vector<std::vector<mx::array>> caps;
+      for (int t0 = 0; t0 < T; t0 += 8) {
+        auto o = forward(mx::slice(ids, {0, t0}, {1, std::min(T, t0 + 8)}), cache, capture, false);
+        mx::eval(o.hidden);
+        hs.push_back(o.hidden);
+        caps.push_back(o.captures);
+      }
+      ForwardOut out{mx::concatenate(hs, 1), {}};
+      for (size_t c = 0; c < caps[0].size(); ++c) {
+        std::vector<mx::array> parts;
+        for (auto& v : caps) parts.push_back(v[c]);
+        out.captures.push_back(mx::concatenate(parts, 1));
+      }
+      return out;
+    }
+  }
   std::vector<mx::array> closed, entry_blocks;
   std::optional<mx::array> messages, entry;
   std::vector<std::pair<int, mx::array>> captured;

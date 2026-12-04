@@ -37,6 +37,10 @@ static void wire_memory() {
   static bool done = false;
   if (done) return;
   done = true;
+  if (inkling::expert_slots_requested()) {  // low-memory mode: no wiring, a small buffer cache
+    mx::set_cache_limit(256ull << 20);
+    return;
+  }
   size_t want = 40ull << 30;
   if (const char* e = std::getenv("INKSPEED_WIRED_GB")) want = std::stoull(e) << 30;
   try {
@@ -125,6 +129,7 @@ static mx::array sample(const mx::array& logits, float temp) {
   return mx::random::categorical(mx::multiply(logits, mx::array(1.0f / temp)), -1);
 }
 
+namespace inkling { void route_log_dump(); }
 static int cmd_generate(const std::string& pack, const std::string& prompt, int max_new,
                         float temp, bool raw) {
   Tokenizer tok(pack);
@@ -185,6 +190,8 @@ static int cmd_generate(const std::string& pack, const std::string& prompt, int 
                   "%.3fs = %.1f tok/s | peak mem %.2f GB\n",
           ids.size(), prefill, ids.size() / prefill, out.size(), dec, out.size() / dec,
           mx::get_peak_memory() / 1e9);
+  inkling::route_log_dump();
+  if (auto* c = inkling::expert_cache()) c->report();
   return 0;
 }
 
@@ -203,8 +210,9 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
   auto ck = Checkpoint::load(pack, /*include_draft=*/true);
   Model m(ck);
   Drafter drafter(std::move(ck.draft), ck.config["mtp_config"], m);
-  fprintf(stderr, "[inkspeed] target + drafter ready in %.2fs (depth %d)\n", secs(t0, clk::now()),
-          depth);
+  fprintf(stderr, "[inkspeed] target + drafter ready in %.2fs (depth %d) | memory %.2f GB (load peak %.2f)\n",
+          secs(t0, clk::now()), depth, mx::get_active_memory() / 1e9, mx::get_peak_memory() / 1e9);
+  mx::reset_peak_memory();  // the decode peak is reported at the end
   auto ids = tok.chat_prompt(prompt);
   int eos = tok.special("<|content_model_end_sampling|>");
   auto cache = m.make_cache();
@@ -413,6 +421,8 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
           rounds ? (double)(out.size() - 1) / rounds : 0.0, drafted ? 100.0 * accepted / drafted : 0.0,
           mx::get_peak_memory() / 1e9);
   if (quiet) printf("%s\n", tok.decode(out).c_str());
+  inkling::route_log_dump();
+  if (auto* c = inkling::expert_cache()) c->report();
   return 0;
 }
 

@@ -49,6 +49,9 @@ Environment knobs:
 | `INKSPEED_NORM_NT`, `INKSPEED_ACT_NT`, `INKSPEED_READ_P_NT` | threads per row for the norm (768), activation (576) and message read (768) |
 | `INKSPEED_DRAFT_BITS=8\|4\|16`, `INKSPEED_DRAFT_MMA=0` | drafter block weights (8-bit through the matrix-unit product by default) |
 | `INKSPEED_MMA_CT`, `INKSPEED_MMA_STEPS` | matrix-unit product: column tiles a simdgroup (1), 64-wide K steps a simdgroup (~9) |
+| `INKSPEED_LOWMEM=1`, `INKSPEED_EXPERT_SLOTS=N` | **low-memory mode**: N experts a layer resident (48 with LOWMEM), the rest read from the shards on demand |
+| `INKSPEED_ROUTELOG=path` | write every visit's routed experts (for `bench/routesim.py`) |
+| `INKSPEED_CHUNK_PREFILL=1` | prefill in 8-row pieces of the fused path, as low-memory mode does (diagnostic) |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
@@ -380,6 +383,47 @@ products at 4 rows, lost to what is there:
 Sharing each x fragment across 2-8 column tiles made it slower, not faster. So it isn't x
 traffic: at 4 bits a step carries only 256 bytes of weights per simdgroup against 8 MMAs and
 their loads. The matrix units pay off where they replace bf16 reads, not against 4-bit matvecs.
+
+## Low-memory mode (`INKSPEED_LOWMEM=1`)
+
+Of the ~16 GB the model takes, 13.8 GB is the routed experts: 24 MoE layers x 128 experts x
+4.48 MB. Low-memory mode keeps 48 slots per layer (5.2 GB; `INKSPEED_EXPERT_SLOTS=N` for another
+count) and leaves the expert tensors unread on disk:
+- Each expert visit routes first, and the CPU reads back the routed ids (one sync a visit).
+- `ExpertCache::ensure` (`src/expert_cache.cpp`) then `pread`s any missing experts from the
+  safetensors shards straight into free or least-recently-used slots.
+- The expert kernels address weights through a 128-entry expert -> slot table. Normal mode
+  passes an identity table, so it is one code path.
+- Prompts run as 8-row pieces of the fused path: the reference path would read every expert.
+- No memory wiring, and MLX's buffer cache is capped at 256 MB.
+
+Picking the size came from routing traces (`INKSPEED_ROUTELOG`, `bench/routesim.py`):
+- Consecutive visits of a layer share ~48% of their experts.
+- Per-layer LRU at 48 slots hits 88-91%, within a few points of optimal (Belady).
+- A static hot set ranked on a warm-up loses: routing drifts over a text.
+
+Measured (same prompts, depth 3):
+
+| | normal | low-memory |
+|---|---|---|
+| peak (process footprint) | ~16.9 GB | 7.6 GB generate / 8.2 GB (7.6 GiB) speculate |
+| `generate` | 86 tok/s | 25 tok/s |
+| `speculate -d 3` code / prose | 133 / 107 | 45 / 36 |
+
+Decode output is identical to normal mode given the same (chunked) prefill. Prompts differ
+only because they go through the fused path instead of the reference one.
+
+The cost per step is ~48 syncs (the CPU must see each visit's routing) plus the expert loads:
+~250 MB a token at 86-82% hits, which came from the OS file cache here (18-29 GB/s). On a
+machine without spare memory those reads hit the SSD. At ~6 GB/s that adds ~40 ms a token,
+so expect roughly 14 tok/s for `generate` and ~17 for `speculate` there (estimated: measuring
+it needs a purged file cache).
+
+Also fixed while getting under 8 GB, in both modes:
+- The kernel compile in `dispatch.cpp` no longer copies large weights into zero buffers.
+- The drafter keeps one copy of each 8-bit weight (the packed one), and drops the bf16 folded
+  table after its 8-bit copy is made.
+Normal mode's peak went 16.4 -> 16.2 GB.
 
 ## What to try next
 

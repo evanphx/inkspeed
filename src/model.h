@@ -2,6 +2,7 @@
 //
 // Ported from MTPLX 2.13.3 `mtplx/models/inkling/model.py` (the stock reference path).
 #pragma once
+#include "expert_cache.h"
 #include <optional>
 #include <vector>
 
@@ -98,6 +99,7 @@ class Layer {
   mx::array operator()(const mx::array& x, std::vector<mx::array>& closed, VisitState& st,
                        const std::optional<mx::array>& messages, bool tape = false) const;
   void collect(std::vector<mx::array>& out) const;  // every weight array (for eager eval)
+  mx::Dtype expert_scale_dtype() const { return gate_up_.scales.dtype(); }
 
   // Fused decode/verify visit for T <= 8 rows (src/fast.cpp). msg_states: the pass's normed
   // prior states [1, T, P, D] (core passes 2-3), msg_queries: this layer's [4, D] queries.
@@ -166,6 +168,7 @@ class Model {
   std::vector<int> visits_;
   std::vector<Layer> layers_;
   Weight embed_, unembed_;
+  std::shared_ptr<ExpertCache> experts_;  // low-memory mode
   mx::array embed_norm_ = mx::array(0.0f), final_norm_ = mx::array(0.0f),
             final_query_ = mx::array(0.0f), message_queries_ = mx::array(0.0f);
 };

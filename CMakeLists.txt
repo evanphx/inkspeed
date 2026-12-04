@@ -31,6 +31,7 @@ add_library(inkling STATIC
   src/tokenizer.cpp
   src/gputime.cpp
   src/dispatch.cpp
+  src/expert_cache.cpp
 )
 target_include_directories(inkling PUBLIC src ${MLX_PY_DIR}/include/metal_cpp)
 target_link_libraries(inkling PUBLIC mlx nlohmann_json::nlohmann_json icucore "-framework QuartzCore")

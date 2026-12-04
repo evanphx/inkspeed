@@ -16,6 +16,7 @@
 #include <stdexcept>
 
 #include "dispatch.h"
+#include "expert_cache.h"
 #include "gputime.h"
 #include "kernels.h"
 #include "model.h"
@@ -1171,7 +1172,7 @@ Kernel make_exp_gu4(int NSG) {
   }
 )";
   return mx::fast::metal_kernel("inkspeed_exp_gu4_" + std::to_string(NSG),
-                                {"sc", "bias", "xin", "rs", "codes", "scales", "o13"},
+                                {"sc", "bias", "xin", "rs", "codes", "scales", "o13", "slots"},
                                 {"mid", "ex", "prob", "rid"}, src.str(),
                                 std::string(kCommon) + kExpertHeader);
 }
@@ -1249,8 +1250,8 @@ Kernel make_exp_down4(int CPT) {  // FP4-round the slot's activation (per thread
   uint e = ex[slot];
   int sub = lane / 4, ln = lane % 4;
   int c = cb * CPT + sg * 8 + sub;
-  const device uint4* w = (const device uint4*)(codes + (size_t)(e * D + c) * (I / 8));
-  const device uchar* sw = scales + (size_t)(e * D + c) * (I / 16);
+  const device uint4* w = (const device uint4*)(codes + (size_t)(slots[e] * D + c) * (I / 8));
+  const device uchar* sw = scales + (size_t)(slots[e] * D + c) * (I / 16);
   float mv[NP], pk = 0;
   for (int j = 0; j < NP; ++j) {
     int k = t + NT * j;
@@ -1282,7 +1283,7 @@ Kernel make_exp_down4(int CPT) {  // FP4-round the slot's activation (per thread
   if (ln == 0) y[slot * D + c] = rbf(acc * ((peak / 1536.0f) * o2[e]));
 )";
   return mx::fast::metal_kernel("inkspeed_exp_down4_" + std::to_string(CPT),
-                                {"mid", "ex", "codes", "scales", "o2"}, {"y"}, src.str(),
+                                {"mid", "ex", "codes", "scales", "o2", "slots"}, {"y"}, src.str(),
                                 std::string(kCommon) + kExpertHeader);
 }
 
@@ -1364,8 +1365,8 @@ Kernel make_exp_down5() {  // down products from pre-rounded activations, shared
   for (int j = 0; j < K; ++j) sl[j] = j < n ? uslot[u * K + j] : 0;
   int sub = lane / 4, ln = lane % 4;
   int c = cb * CPT + sg * 8 + sub;
-  const device uint4* w = (const device uint4*)(codes + (size_t)(e * D + c) * (I / 8));
-  const device uchar* sw = scales + (size_t)(e * D + c) * (I / 16);
+  const device uint4* w = (const device uint4*)(codes + (size_t)(slots[e] * D + c) * (I / 8));
+  const device uchar* sw = scales + (size_t)(slots[e] * D + c) * (I / 16);
   float acc[K] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int it = 0; it < 9; ++it) {
     int q = it * 4 + ln;
@@ -1478,8 +1479,8 @@ Kernel make_exp_down6() {
   int n = ucnt[u];
   int sub = lane / 4, ln = lane % 4;
   int c = cb * CPT + sg * 8 + sub;
-  const device uint4* w = (const device uint4*)(codes + (size_t)(e * D + c) * (I / 8));
-  const device uchar* sw = scales + (size_t)(e * D + c) * (I / 16);
+  const device uint4* w = (const device uint4*)(codes + (size_t)(slots[e] * D + c) * (I / 8));
+  const device uchar* sw = scales + (size_t)(slots[e] * D + c) * (I / 16);
   float acc[K] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int it = 0; it < 9; ++it) {
     int q = it * 4 + ln;
@@ -1665,8 +1666,8 @@ Kernel make_panel(const PanelSpec& p) {
   if (slot >= plan[0]) return;
   const device uint* ps = plan + 1 + slot * PS;
   const uint e = ps[0], M = ps[1];
-  const device uint* wexp = codes + size_t(e) * 2304 * CW;
-  const device uchar* sexp = scales + size_t(e) * 2304 * SW;
+  const device uint* wexp = codes + size_t(slots[e]) * 2304 * CW;
+  const device uchar* sexp = scales + size_t(slots[e]) * 2304 * SW;
   for (int st = 0; st < RPS / R; ++st) {
     const uint n0 = tile * (S * RPS) + sg * RPS + st * R;
     for (uint m0 = 0; m0 < M; m0 += MC) {
@@ -1707,7 +1708,7 @@ Kernel make_panel(const PanelSpec& p) {
     }
   }
 )";
-  return mx::fast::metal_kernel("inkspeed_" + p.key(), {"plan", "x", "codes", "scales"}, {"raw"},
+  return mx::fast::metal_kernel("inkspeed_" + p.key(), {"plan", "x", "codes", "scales", "slots"}, {"raw"},
                                 src.str(), kPanelHeader);
 }
 
@@ -1746,8 +1747,8 @@ Kernel make_exp_gu7(int S) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint e = e_tg;
   const uint n0 = tile * (S * RPS) + sg * RPS;
-  const device uint* wexp = codes + size_t(e) * 2 * I * (D / 8);
-  const device uchar* sexp = scales + size_t(e) * 2 * I * (D / 16);
+  const device uint* wexp = codes + size_t(slots[e]) * 2 * I * (D / 8);
+  const device uchar* sexp = scales + size_t(slots[e]) * 2 * I * (D / 16);
   const device float* xr = xin + r * D + 8 * lane;
   float res[RPS] = {0, 0};
   for (int b = 0; b < D / 256; ++b) {
@@ -1773,7 +1774,7 @@ Kernel make_exp_gu7(int S) {
   }
 )";
   return mx::fast::metal_kernel("inkspeed_exp_gu7_" + std::to_string(S),
-                                {"sc", "bias", "xin", "rs", "codes", "scales", "o13"},
+                                {"sc", "bias", "xin", "rs", "codes", "scales", "o13", "slots"},
                                 {"mid", "ex", "prob", "rid"}, src.str(),
                                 std::string(kCommon) + kExpertHeader + kPanelHeader);
 }
@@ -2071,6 +2072,31 @@ static mx::array run_read(const ReadSpec& spec, std::vector<mx::array> inputs, i
 mx::array fast_qmv(const mx::array& h, const Weight& w, int n_out, float cap, mx::Dtype out_t,
                    int seg1 = 1 << 30, int seg2 = 1 << 30);
 
+// INKSPEED_ROUTELOG=path: every expert visit's routed experts (layer, W*8 ids), written at exit
+// by route_log_dump (one line a visit: "layer rows id id ...").
+static std::vector<std::pair<int, mx::array>>& route_log() {
+  static std::vector<std::pair<int, mx::array>> v;
+  return v;
+}
+static bool route_log_on() {
+  static bool v = std::getenv("INKSPEED_ROUTELOG") != nullptr;
+  return v;
+}
+void route_log_dump() {
+  if (!route_log_on()) return;
+  FILE* f = fopen(std::getenv("INKSPEED_ROUTELOG"), "w");
+  for (auto& [layer, ex] : route_log()) {
+    auto e = mx::astype(ex, mx::uint32);
+    mx::eval(e);
+    int n = e.size();
+    fprintf(f, "%d %d", layer, n / 8);
+    for (int i = 0; i < n; ++i) fprintf(f, " %u", e.data<uint32_t>()[i]);
+    fprintf(f, "\n");
+  }
+  fclose(f);
+  fprintf(stderr, "[routelog] %zu visits written\n", route_log().size());
+}
+
 mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitState& st,
                       const std::optional<mx::array>& msg_states, const mx::array& msg_queries,
                       bool tape) const {
@@ -2186,7 +2212,8 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   // 4. KV rows: post writes them into the cache buffers directly (rows [len, len + W))
   st.kv.reserve(W, {1, NKV, W, HD}, mx::bfloat16);
   auto prm = mx::array({qoff, roff, koff, voff, st.kv.len, static_cast<int>(st.kv.k->shape(2))});
-  auto& post = kernel_cache(sliding_ ? "post3_s" : "post3_g", [&] { return make_post2(sliding_); });
+  auto& post = kernel_cache(sliding_ ? "post3_s" : "post3_g",
+                           [&] { return std::move(make_post2(sliding_).writes_inputs()); });
   std::vector<mx::array> post_in{qs, ks, vs, qin, q_scale_, r_scale_, rel_basis_, sink_.w, F.convw[0],
                   F.convw[1], sliding_ ? dummy : F.kdyn, sliding_ ? dummy : F.vdyn,  // (unused when sliding)
                   state(0, KVW), state(1, KVW), tau, prm, *st.kv.k, *st.kv.v};
@@ -2267,6 +2294,38 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
   // there). INKSPEED_EXPERTS=wide|mlx|shared|own forces one.
   static const char* forced = std::getenv("INKSPEED_EXPERTS");
   std::string emode = forced ? forced : (W == 1 ? "wide" : "panel");
+  if (expert_cache() && emode != "wide" && emode != "panel")
+    throw std::runtime_error("low-memory mode supports the wide and panel expert paths only");
+  // Expert weights for the kernels: the full tensors and an identity table, or (low-memory mode)
+  // the layer's slot buffers after a sync that makes this visit's routed experts resident.
+  // `r` is the routed expert ids [W * 8] (routed = true) or the router scores [W, 128].
+  struct ExpertWeights {
+    mx::array gu_codes, gu_scales, dn_codes, dn_scales, slots;
+  };
+  auto expert_weights = [&](const mx::array& r, int rows, bool routed = false) -> ExpertWeights {
+    auto* cache = expert_cache();
+    if (!cache) {
+      static const mx::array identity = [] {
+        auto a = mx::arange(128, mx::int32);
+        mx::eval(a);
+        return a;
+      }();
+      return {mx::reshape(gate_up_.codes, {-1}), mx::reshape(gate_up_.scales, {-1}),
+              mx::reshape(down_.codes, {-1}), mx::reshape(down_.scales, {-1}), identity};
+    }
+    mx::array ex = r;
+    if (!routed) {
+      auto& rp = kernel_cache("route_plan", [] { return make_route_plan(); });
+      ex = rp({r, router_bias_}, {{rows * 8}, {rows * 8}, {1 + 128 * PLAN_STRIDE}},
+              {mx::uint32, mx::float32, mx::uint32}, {256, 1, 1}, {256, 1, 1}, {}, std::nullopt,
+              false, {})[0];
+    }
+    mx::eval(ex);  // the sync: everything up to this visit's routing
+    std::vector<uint32_t> ids(ex.data<uint32_t>(), ex.data<uint32_t>() + rows * 8);
+    auto slots = cache->ensure(index_, ids);
+    return {cache->gu_codes(index_), cache->gu_scales(index_), cache->dn_codes(index_),
+            cache->dn_scales(index_), slots};
+  };
   if (skip_experts) {
     cb = {mx::astype(residual, mx::bfloat16), mx::zeros({1, 3 + W, D}, mx::float32)};
   } else if (emode == "wide") {
@@ -2279,8 +2338,9 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     // gate/up: GU7 (panel layout) by default; INKSPEED_GU7_S=0 restores GU4
     static int gs7 = std::getenv("INKSPEED_GU7_S") ? std::atoi(std::getenv("INKSPEED_GU7_S")) : 4;
     std::vector<mx::array> go;
-    std::vector<mx::array> gin{sc, router_bias_, xin, xrs, mx::reshape(gate_up_.codes, {-1}),
-                               mx::reshape(gate_up_.scales, {-1}), gate_up_.outer};
+    auto ew = expert_weights(sc, W);
+    std::vector<mx::array> gin{sc, router_bias_, xin, xrs, ew.gu_codes, ew.gu_scales,
+                               gate_up_.outer, ew.slots};
     std::vector<mx::Shape> gshapes{{W * 8, 1152}, {W * 8}, {W * 8}, {W * 8}};
     std::vector<mx::Dtype> gtypes{mx::float32, mx::uint32, mx::float32, mx::uint32};
     if (gs7 > 0) {
@@ -2289,9 +2349,11 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
               {32 * gs7, 1, 1}, {}, std::nullopt, false, {});
     } else {
       auto& g4 = kernel_cache("exp_gu4_8", [] { return make_exp_gu4(8); });
-      go = g4(gin, gshapes, gtypes, {256 * W * 8 * 72, 1, 1}, {256, 1, 1}, {}, std::nullopt,
-              false, {});
+      if (expert_cache()) throw std::runtime_error("GU4 does not support the expert cache");
+      go = g4(std::vector<mx::array>(gin.begin(), gin.end() - 1), gshapes, gtypes,
+              {256 * W * 8 * 72, 1, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
     }
+    if (route_log_on()) route_log().push_back({index_, go[1]});
     if (W > 1 && std::getenv("INKSPEED_ROUTESTATS")) {  // distinct experts per verify visit
       static long visits = 0, distinct = 0;
       auto exv = go[1];
@@ -2305,8 +2367,7 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     go[0] = gputime::mark(go[0], "8.w.gu");
     static int cpt = std::getenv("INKSPEED_DOWN_CPT") ? std::atoi(std::getenv("INKSPEED_DOWN_CPT")) : 128;
     auto& d4 = kernel_cache("exp_down4_" + std::to_string(cpt), [] { return make_exp_down4(cpt); });
-    auto yv = d4({go[0], go[1], mx::reshape(down_.codes, {-1}), mx::reshape(down_.scales, {-1}),
-                  down_.outer},
+    auto yv = d4({go[0], go[1], ew.dn_codes, ew.dn_scales, down_.outer, ew.slots},
                  {{W * 8, D}}, {mx::float32}, {4 * cpt * W * 8 * (D / cpt), 1, 1}, {4 * cpt, 1, 1},
                  {}, std::nullopt, false, {})[0];
     yv = gputime::mark(yv, "8.w.dn");
@@ -2353,10 +2414,11 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     auto pl = rp({sc, router_bias_}, {{W * 8}, {W * 8}, {1 + 128 * PLAN_STRIDE}},
                  {mx::uint32, mx::float32, mx::uint32}, {256, 1, 1}, {256, 1, 1}, {},
                  std::nullopt, false, {});
-    auto panel = [&](const PanelSpec& ps, const mx::array& xv, const PackedExperts& pe) {
+    auto ew = expert_weights(pl[0], W, /*routed=*/true);
+    auto panel = [&](const PanelSpec& ps, const mx::array& xv, bool down) {
       auto& k = kernel_cache(ps.key(), [&] { return make_panel(ps); });
       int tgr = ps.S * ps.RPS;
-      return k({pl[2], xv, mx::reshape(pe.codes, {-1}), mx::reshape(pe.scales, {-1})},
+      return k({pl[2], xv, down ? ew.dn_codes : ew.gu_codes, down ? ew.dn_scales : ew.gu_scales, ew.slots},
                {{W * 8, D}}, {mx::float32}, {(D / tgr) * 32 * ps.S, std::min(8 * W, 128), 1},
                {32 * ps.S, 1, 1}, {}, std::nullopt, false, {})[0];
     };
@@ -2385,14 +2447,15 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
         fprintf(stderr, "[routes] W=%d: %.1f distinct experts of %d routed slots per visit\n", W,
                 double(distinct) / visits, W * 8);
     }
+    if (route_log_on()) route_log().push_back({index_, pl[0]});
     pl[2] = gputime::mark(pl[2], "8.e.plan");
-    auto gu = gputime::mark(panel(gspec, xin, gate_up_), "8.e.gu");
+    auto gu = gputime::mark(panel(gspec, xin, false), "8.e.gu");
     auto& act = kernel_cache("act2", [] { return make_act2(); });
     auto ac = act({gu, xrs, pl[0], gate_up_.outer}, {{W * 8, 1152}, {W * 8}},
                   {dspec.xh ? mx::float16 : mx::float32, mx::float32}, {act_nt() * W * 8, 1, 1},
                   {act_nt(), 1, 1}, {}, std::nullopt, false, {});
     ac[0] = gputime::mark(ac[0], "8.e.act");
-    auto dn = gputime::mark(panel(dspec, ac[0], down_), "8.e.dn");
+    auto dn = gputime::mark(panel(dspec, ac[0], true), "8.e.dn");
     auto& comb = kernel_cache("combine", [] { return make_combine(); });
     cb = comb({dn, ac[1], pl[0], down_.outer, pl[1], residual, state(3, D), F.convw[3]},
               {{1, W, D}, {1, 3 + W, D}}, {mx::bfloat16, mx::float32}, {D, 1, 1}, {64, 1, 1}, {},

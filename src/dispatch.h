@@ -24,6 +24,11 @@ struct CompiledKernel;
 class Kernel {
  public:
   Kernel(mx::fast::CustomKernelFunction fn) : fn_(std::move(fn)) {}
+  // The kernel writes through an input (e.g. the K/V cache): compile it on zero copies only.
+  Kernel& writes_inputs() {
+    writes_inputs_ = true;
+    return *this;
+  }
 
   std::vector<mx::array> operator()(
       const std::vector<mx::array>& inputs, const std::vector<mx::Shape>& output_shapes,
@@ -35,6 +40,7 @@ class Kernel {
 
  private:
   mx::fast::CustomKernelFunction fn_;
+  bool writes_inputs_ = false;
   std::vector<std::shared_ptr<CompiledKernel>> variants_;
 };
 

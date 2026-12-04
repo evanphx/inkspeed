@@ -39,6 +39,7 @@ MmaWeight mma_pack(const Weight& w);
 mx::array mma_matmul(const mx::array& h, const MmaWeight& w, mx::Dtype out_t);
 
 struct Checkpoint {
+  std::string dir;            // the pack
   json config;                // config.json
   json text;                  // config["text_config"]
   std::unordered_map<std::string, mx::array> tensors;  // "model.llm." prefix stripped

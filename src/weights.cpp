@@ -24,6 +24,7 @@ mx::array linear(const mx::array& x, const Weight& W) {
 Checkpoint Checkpoint::load(const std::string& dir_s, bool include_draft) {
   fs::path dir(dir_s);
   Checkpoint ck;
+  ck.dir = dir_s;
   ck.config = read_json(dir / "config.json");
   if (ck.config.value("model_type", "") != "inkling2_loop")
     throw std::runtime_error("expected an Inkling 2 Mini (inkling2_loop) checkpoint");

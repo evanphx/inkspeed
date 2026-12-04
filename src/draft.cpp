@@ -12,12 +12,20 @@ namespace inkling {
 static mx::array f32(const mx::array& a) { return mx::astype(a, mx::float32); }
 static mx::array lin(const mx::array& x, const mx::array& w) { return mx::matmul(x, mx::transpose(w)); }
 
-// The blocks' linears: 8-bit weights through the matrix-unit product for <= 8 rows (MLX's
-// quantized_matmul is slower than its bf16 matmul at 8 rows), else MLX.
+// The blocks' linears: 8-bit weights through the matrix-unit product (MLX's quantized_matmul is
+// slower than its bf16 matmul at 8 rows), 8 rows at a time for longer inputs (prompts).
 static mx::array dlin(const mx::array& x, const Drafter::BlockRef& b, const std::string& k) {
   const auto* p = b.P(k);
-  if (p && x.size() / x.shape(-1) <= 8) return mma_matmul(x, *p, x.dtype());
-  return linear(x, b.L(k));
+  if (!p) return linear(x, b.L(k));
+  int K = x.shape(-1), rows = static_cast<int>(x.size() / K);
+  if (rows <= 8) return mma_matmul(x, *p, x.dtype());
+  auto x2 = mx::reshape(x, {rows, K});
+  std::vector<mx::array> parts;
+  for (int r = 0; r < rows; r += 8)
+    parts.push_back(mma_matmul(mx::slice(x2, {r, 0}, {std::min(rows, r + 8), K}), *p, x.dtype()));
+  auto shape = x.shape();
+  shape.back() = p->N;
+  return mx::reshape(mx::concatenate(parts, 0), shape);
 }
 
 Drafter::Drafter(std::unordered_map<std::string, mx::array> w, const json& mc, const Model& target)
@@ -88,6 +96,7 @@ Drafter::Drafter(std::unordered_map<std::string, mx::array> w, const json& mc, c
       if (mma && dbits == 8 && a.shape(0) % 8 == 0 && a.shape(1) % 64 == 0) {
         mx::eval(W.w, *W.scales, *W.biases);
         b.mw.emplace(k, mma_pack(W));
+        b.lw.erase(k);  // the packed copy serves every row count
       }
     }
   // Materialize (see Model: lazy loads must not leak into compiled graphs) and fold the head.
@@ -97,8 +106,10 @@ Drafter::Drafter(std::unordered_map<std::string, mx::array> w, const json& mc, c
       all.push_back(W.w);
       if (W.affine()) all.push_back(*W.scales), all.push_back(*W.biases);
     }
-    for (auto it = b.w.begin(); it != b.w.end();) {  // quantized originals are not kept
-      if (b.lw.count(it->first) && b.lw.at(it->first).affine()) it = b.w.erase(it);
+    for (auto& [k, m] : b.mw) all.insert(all.end(), {m.q, m.sb});
+    for (auto it = b.w.begin(); it != b.w.end();) {  // quantized / packed originals are not kept
+      bool q = (b.lw.count(it->first) && b.lw.at(it->first).affine()) || b.mw.count(it->first);
+      if (q) it = b.w.erase(it);
       else all.push_back(it->second), ++it;
     }
   }
@@ -141,6 +152,7 @@ void Drafter::build_fold() {
     fold_q_.w = mx::contiguous(mat);
     mx::eval(fold_q_.w, fold_b_);
   }
+  folded_ = mx::array(0.0f);  // (only its copies above are used)
 }
 
 DraftCache Drafter::make_cache() const {

@@ -111,10 +111,12 @@ std::vector<mx::array> Kernel::operator()(
       break;
     }
   if (!k) {
-    // Compile through MLX once: run its kernel on zero inputs of the same shapes (zeros, so
-    // kernels that write through an input, like the K/V cache, touch only the dummies).
+    // Compile through MLX once by running its kernel. Small inputs become zeros of the same
+    // shape; large ones (weights) are passed as they are, so the compile doesn't allocate a copy
+    // of a 200 MB weight. A kernel that writes through an input (writes_inputs) gets zeros only.
     std::vector<mx::array> zeros;
-    for (auto& a : inputs) zeros.push_back(mx::zeros(a.shape(), a.dtype()));
+    for (auto& a : inputs)
+      zeros.push_back(!writes_inputs_ && a.nbytes() > (16u << 20) ? a : mx::zeros(a.shape(), a.dtype()));
     auto outs = fn_(zeros, output_shapes, output_dtypes, grid, threadgroup, {}, std::nullopt,
                     false, {});
     auto prim = outs[0].primitive_ptr();  // (before eval: evaluation detaches the graph)
