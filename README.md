@@ -312,11 +312,34 @@ stays).
   short convolutions would need per-branch state. It loses. Prose's misses are mostly beyond
   the top 8 (33-37% of rounds), where only a better drafter helps.
 
+### Launch fusion (measured: does not pay here)
+
+A 4-row verify launches ~860 kernels (1,278 of ours counting outputs, plus 68 MLX products).
+Chaining 768 extra dependent copies into the step costs 1.6-2.8 ms, so a launch boundary is
+~2-3.5 µs. `bench/rawmetal.cpp` shows MLX's style (concurrent encoder + buffer barriers) costs
+about the same as a serial encoder (1.8-2.3 vs 1.7-1.8 µs GPU a dispatch). So the barriers aren't
+the cost; draining and refilling the GPU is. Two fusions, both slower:
+- **Router + plan, the last threadgroup building the plan** (atomic counter): +0.3 ms a verify,
+  -3% end to end. The plan then runs serially after every router threadgroup, which costs more
+  than the boundary it saves. It also needs care: plain stores from other threadgroups were
+  not visible to the last one even after a device fence (2,999 of 3,000 stress runs wrong);
+  atomic stores and loads were (0 wrong). And independent graphs can run the same launch
+  concurrently, so a shared counter deadlocks the step (`checkspec` hung).
+- **The plan rebuilt inside every gate/up threadgroup** (as GU7 does for one row): +3.3 ms a
+  verify. With ~6,000 threadgroups keeping the GPU full, the per-threadgroup prologue is not
+  hidden.
+
+A small kernel's cost here is mostly its own serial latency, not the boundary around it. What
+would still help is making individual small kernels faster, not merging launches.
+
 ## What to try next
 
 - **Launch replay** (MTPLX's route): record a step's launches once and replay them. With
   pipelined rounds the CPU work is mostly hidden behind the GPU, and ~0.4 ms of idle is left a
   round, so this matters less now than it did.
+- **Shorter serial paths in the small kernels**: the reads (13-28 µs), plan (13), activation
+  (19), attention reduce (6-10) and controller kernels (9-13) are latency-bound. Find their
+  serial chains (barriers, loops over rows, top-8 rounds) rather than fusing launches.
 - **An 8-row quantized product on the simdgroup matrix units**, for the drafter blocks with
   8-bit weights (~1.0 -> ~0.4 ms a round) and maybe the output head (4-bit, ~390 GB/s now).
 - **Drafter per-guess chain**: the Markov pass is ~15 small dependent ops per guess (gather,

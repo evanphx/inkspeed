@@ -83,7 +83,7 @@ class Dispatch : public mx::Primitive {
                          MTL::Size(std::min(tx, gx), std::min(ty, gy), std::min(tz, gz)));
   }
 
-  const char* name() const override { return "InkspeedKernel"; }
+  const char* name() const override { return k_->name.c_str(); }
 
  private:
   std::shared_ptr<CompiledKernel> k_;

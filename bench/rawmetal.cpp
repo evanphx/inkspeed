@@ -18,17 +18,22 @@ int main() {
   auto fn = lib->newFunction(NS::String::string("step", NS::UTF8StringEncoding));
   auto pso = dev->newComputePipelineState(fn, &err);
   auto q = dev->newCommandQueue();
+  for (int mode = 0; mode < 2; ++mode)
   for (int size : {8, 2304, 147456}) {
     auto buf = dev->newBuffer(size * 4, MTL::ResourceStorageModeShared);
     for (int rep = 0; rep < 3; ++rep) {
       int n = 8000;
       auto t0 = clk::now();
       auto cb = q->commandBuffer();
-      auto enc = cb->computeCommandEncoder(MTL::DispatchTypeSerial);  // each dispatch waits for the previous
+      // mode 0: serial encoder (each dispatch waits for the previous); 1: MLX's style, a
+      // concurrent encoder with a buffer barrier between dependent dispatches
+      auto enc = cb->computeCommandEncoder(mode ? MTL::DispatchTypeConcurrent : MTL::DispatchTypeSerial);
       enc->setComputePipelineState(pso);
       enc->setBuffer(buf, 0, 0);
-      for (int i = 0; i < n; ++i)
+      for (int i = 0; i < n; ++i) {
+        if (mode) enc->memoryBarrier(MTL::BarrierScopeBuffers);
         enc->dispatchThreads(MTL::Size(size, 1, 1), MTL::Size(std::min(size, 256), 1, 1));
+      }
       enc->endEncoding();
       auto t1 = clk::now();
       cb->commit();
@@ -36,7 +41,7 @@ int main() {
       auto t2 = clk::now();
       double gpu = (cb->GPUEndTime() - cb->GPUStartTime()) * 1e6;
       if (rep == 2)
-        printf("size %7d: encode %.2f us/dispatch | GPU %.2f us/dispatch | wall %.2f us/dispatch\n", size,
+        printf("%s size %7d: encode %.2f us/dispatch | GPU %.2f us/dispatch | wall %.2f us/dispatch\n", mode ? "concurrent+barrier" : "serial", size,
                std::chrono::duration<double, std::micro>(t1 - t0).count() / n, gpu / n,
                std::chrono::duration<double, std::micro>(t2 - t0).count() / n);
     }
