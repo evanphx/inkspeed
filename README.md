@@ -14,9 +14,8 @@ speculation on its own MTP head about 100 tok/s against mlx-lm's 62; see
 
 Like [ds4](https://github.com/antirez/ds4), inkspeed is one program for one model. It has an
 interactive chat, a one-shot mode and an OpenAI-compatible server, and a script downloads the
-weights separately. On smaller machines it switches to a low-memory mode on its own, keeping
-only some experts in memory: Inkling under 24 GB, about 40 tok/s in an 8 GB footprint; Qwen4
-under 32 GB, about 32 tok/s in 8–9 GB.
+weights separately. It also runs both models on Macs with less memory than the weights need,
+by keeping only the experts in use in memory (see [Small machines](#small-machines)).
 
 ## Use it
 
@@ -66,6 +65,31 @@ back. `stop` sequences and images aren't supported.
 
 `make dist` builds a single 0.16 GB `inkspeed` that runs on other Macs with nothing installed;
 see [docs/distributing.md](docs/distributing.md).
+
+## Small machines
+
+Both models are mixtures of experts: each token uses 8 of each layer's experts (128 for Inkling,
+256 for Qwen4), and the experts are most of the weights. On a Mac without room for all of them,
+inkspeed keeps the weights the same and does not leave paging to the OS. It holds a fixed
+number of experts per layer in memory, reads the ones routing picks from the weight files on
+disk as they're needed, and evicts the least recently used. The output is the same model's:
+with every expert resident it matches normal mode exactly, and Qwen4 stays bit-exact with
+mlx-lm on MLX 0.32.4.
+
+It turns on by itself and sizes itself to half the machine:
+
+| model | normal mode needs | 16 GB Mac | 24 GB Mac |
+|---|---|---|---|
+| Inkling 2 Mini | ~17 GB, 131 tok/s | 7.5–8.4 GB, ~41 tok/s | normal mode fits |
+| Qwen4-35B-A3B | ~23 GB, 90–100 tok/s | 8.3–9.2 GB, 32 tok/s | 12.3 GB, 38 tok/s |
+
+Speculative decoding keeps working, and long prompts run their experts in batches, so each
+prompt piece reads a layer's experts about once (a 4K-token Qwen4 prompt in 7.4 s at 16 GB). The
+numbers above were measured on an M3 Ultra told it had less memory
+(`INKSPEED_ASSUME_MEM_GB=16`), with the expert files in the OS file cache. A real 16 GB Mac
+reads them from its SSD, which costs more per token: expect something like 25 tok/s for Qwen4.
+`INKSPEED_LOWMEM=0` or `1` forces the mode off or on; see
+[docs/low-memory.md](docs/low-memory.md) for how it works and how it was sized.
 
 ## Evaluate it
 
