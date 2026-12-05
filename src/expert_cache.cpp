@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 namespace inkling {
 
@@ -52,22 +53,44 @@ std::pair<double, double> memory_bytes() {
 }
 }  // namespace
 
+SlotPolicy inkling_slot_policy() {
+  // normal mode peaks near 17 GB; MTPLX's floor for this pack is 24 GiB; non-expert weights,
+  // drafter and runtime ~2.5 GB; a slot in each of 24 layers is 24 x 4.48 MB
+  return {"Inkling", 17e9, 24.0 * (1ull << 30), 2.5e9, 24 * 4.48e6, 32, 96, 48};
+}
+
+SlotPolicy qwen4_slot_policy() {
+  // normal mode peaks at ~23.2 GB (20.2 resident + activations); non-expert weights (1.7 GB),
+  // the MTP head (0.5 GB, resident) and runtime ~2.6 GB; a slot in each of 40 layers is
+  // 40 x 1.77 MB. Past ~160 slots the hit rate stops climbing (bench/routesim.py).
+  return {"Qwen4", 23.2e9, 32.0 * (1ull << 30), 2.6e9, 40 * 1.77e6, 32, 160, 96};
+}
+
+namespace {
+SlotPolicy& policy() {
+  static SlotPolicy p = inkling_slot_policy();
+  return p;
+}
+}  // namespace
+
+void set_slot_policy(const SlotPolicy& p) { policy() = p; }
+
 // Experts kept per layer (0 = all resident). Explicit settings win: INKSPEED_EXPERT_SLOTS=N,
-// INKSPEED_LOWMEM=1 (48) or 0 (off). Otherwise the mode turns on by itself when the machine has
-// under 24 GiB (MTPLX's floor for this pack) or under ~19 GB available now (normal mode peaks
-// near 17 GB), with as many slots as half the memory affords (32-96 a layer).
+// INKSPEED_LOWMEM=1 (the policy's count) or 0 (off). Otherwise the mode turns on by itself when
+// the machine is under the policy's size or normal mode's peak (+2 GB) isn't available now,
+// with as many slots as half the memory affords, in the policy's range.
 int expert_slots_requested() {
   static int v = [] {
+    const SlotPolicy& p = policy();
     if (const char* e = std::getenv("INKSPEED_EXPERT_SLOTS")) return std::atoi(e);
-    if (const char* e = std::getenv("INKSPEED_LOWMEM")) return std::atoi(e) ? 48 : 0;
+    if (const char* e = std::getenv("INKSPEED_LOWMEM")) return std::atoi(e) ? p.forced : 0;
     auto [total, avail] = memory_bytes();
-    const double normal_peak = 17e9, headroom = 2e9;
-    if (total >= 24.0 * (1ull << 30) && avail >= normal_peak + headroom) return 0;
+    const double headroom = 2e9;
+    if (total >= p.min_total && avail >= p.normal_peak + headroom) return 0;
     // Budget: what's available, but at most half the machine (the OS and other apps keep the
-    // rest); minus the non-expert weights, drafter and runtime (~2.5 GB). One slot in every
-    // layer costs 24 x 4.48 MB.
-    double budget = std::min(avail, total / 2) - 2.5e9;
-    int slots = std::clamp(static_cast<int>(budget / (24 * 4.48e6)), 32, 96);
+    // rest), minus what stays resident besides the experts.
+    double budget = std::min(avail, total / 2) - p.fixed;
+    int slots = std::clamp(static_cast<int>(budget / p.per_slot), p.lo, p.hi);
     fprintf(stderr,
             "[inkspeed] %.1f GB of memory, %.1f GB available: low-memory mode on, %d experts a "
             "layer (INKSPEED_LOWMEM=0 turns it off)\n",
@@ -77,50 +100,92 @@ int expert_slots_requested() {
   return v;
 }
 
+struct ExpertCache::Headers {
+  ModelFiles& files;
+  json index;
+  std::map<std::string, std::pair<int, json>> by_shard;  // shard -> (fd, header)
+  // The tensor's (fd, its first byte, its header entry).
+  std::tuple<int, uint64_t, json> find(const std::string& key) {
+    auto shard = index.at(key).get<std::string>();
+    auto it = by_shard.find(shard);
+    if (it == by_shard.end()) {
+      auto sl = files.slice(shard);  // (the descriptor belongs to the model source)
+      uint64_t n = 0;
+      if (pread(sl.fd, &n, 8, sl.offset) != 8) throw std::runtime_error("expert cache: bad header " + sl.label);
+      std::string h(n, '\0');
+      if (pread(sl.fd, h.data(), n, sl.offset + 8) != static_cast<ssize_t>(n))
+        throw std::runtime_error("expert cache: bad header");
+      json j = json::parse(h);
+      j["__base"] = sl.offset + 8 + n;
+      it = by_shard.emplace(shard, std::make_pair(sl.fd, j)).first;
+    }
+    auto& [fd, h] = it->second;
+    auto& e = h.at(key);
+    return {fd, h["__base"].get<uint64_t>() + e["data_offsets"][0].get<uint64_t>(), e};
+  }
+};
+
+void ExpertCache::finish(const char* what) {
+  for (auto& L : L_) {
+    L.slot_of.assign(experts_, -1);
+    L.expert_in.assign(slots_, -1);
+    L.last_use.assign(slots_, 0);
+  }
+  double gb = 0;
+  for (auto& L : L_)
+    for (auto& b : L.buf) gb += b.nbytes() / 1e9;
+  fprintf(stderr, "[inkspeed] low-memory mode: %d expert slots a layer (%.2f GB of %s experts)\n",
+          slots_, gb, what);
+}
+
+ExpertCache::ExpertCache(const std::string& dir, const std::vector<std::vector<std::string>>& keys,
+                         int experts, int slots)
+    : slots_(slots), experts_(experts) {
+  auto& files = ModelFiles::at(dir);
+  Headers hs{files, json::parse(files.text("model.safetensors.index.json"))["weight_map"], {}};
+  static const std::map<std::string, mx::Dtype> dtypes = {
+      {"U32", mx::uint32}, {"U8", mx::uint8}, {"BF16", mx::bfloat16}, {"F16", mx::float16},
+      {"F32", mx::float32}};
+  L_.resize(keys.size());
+  for (size_t l = 0; l < keys.size(); ++l) {
+    for (auto& key : keys[l]) {
+      auto [fd, first, e] = hs.find(key);
+      uint64_t n = e["data_offsets"][1].get<uint64_t>() - e["data_offsets"][0].get<uint64_t>();
+      auto shape = e["shape"].get<std::vector<int>>();
+      if (shape.empty() || shape[0] != experts || n % experts)
+        throw std::runtime_error("expert cache: unexpected tensor " + key);
+      L_[l].src.push_back({fd, first, n / experts});
+      shape[0] = slots;
+      auto b = mx::zeros(mx::Shape(shape.begin(), shape.end()), dtypes.at(e["dtype"].get<std::string>()));
+      mx::eval(b);
+      L_[l].buf.push_back(b);
+    }
+  }
+  finish("the");
+}
+
 ExpertCache::ExpertCache(const std::string& dir, int layers, int slots, mx::Dtype scale_dtype)
     : slots_(slots) {
   auto& files = ModelFiles::at(dir);
-  json index = json::parse(files.text("model.safetensors.index.json"))["weight_map"];
-  std::map<std::string, std::pair<int, json>> headers;  // shard -> (fd, header)
-  auto header = [&](const std::string& shard) -> std::pair<int, json>& {
-    auto it = headers.find(shard);
-    if (it != headers.end()) return it->second;
-    auto sl = files.slice(shard);  // (the descriptor belongs to the model source)
-    int fd = sl.fd;
-    uint64_t n = 0;
-    if (pread(fd, &n, 8, sl.offset) != 8) throw std::runtime_error("expert cache: bad header " + sl.label);
-    std::string h(n, '\0');
-    if (pread(fd, h.data(), n, sl.offset + 8) != static_cast<ssize_t>(n)) throw std::runtime_error("expert cache: bad header");
-    json j = json::parse(h);
-    j["__base"] = sl.offset + 8 + n;
-    return headers.emplace(shard, std::make_pair(fd, j)).first->second;
-  };
+  Headers hs{files, json::parse(files.text("model.safetensors.index.json"))["weight_map"], {}};
   const char* names[4] = {"w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"};
   L_.resize(layers);
   for (int l = 0; l < layers; ++l) {
     auto& L = L_[l];
     for (int t = 0; t < 4; ++t) {
       std::string key = "model.llm.layers." + std::to_string(l) + ".mlp.experts." + names[t];
-      auto& [fd, h] = header(index.at(key).get<std::string>());
-      auto& e = h.at(key);
+      auto [fd, first, e] = hs.find(key);
       uint64_t b0 = e["data_offsets"][0], b1 = e["data_offsets"][1];
-      uint64_t base = h["__base"];
       if ((b1 - b0) % 128) throw std::runtime_error("expert cache: odd tensor " + key);
-      L.src[t] = {fd, base + b0, (b1 - b0) / 128};
+      L.src.push_back({fd, first, (b1 - b0) / 128});
       bool codes = t % 2 == 0;
       int elems = static_cast<int>(slots * L.src[t].bytes / (codes ? 4 : 1));
       auto b = mx::zeros({elems}, codes ? mx::uint32 : scale_dtype);
       mx::eval(b);
       L.buf.push_back(b);
     }
-    L.expert_in.assign(slots, -1);
-    L.last_use.assign(slots, 0);
   }
-  double gb = 0;
-  for (auto& L : L_)
-    for (auto& b : L.buf) gb += b.nbytes() / 1e9;
-  fprintf(stderr, "[inkspeed] low-memory mode: %d expert slots a layer (%.2f GB of experts)\n",
-          slots, gb);
+  finish("Inkling");
 }
 
 ExpertCache::~ExpertCache() = default;
@@ -130,7 +195,7 @@ mx::array ExpertCache::ensure(int layer, const std::vector<uint32_t>& experts) {
   ++tick_;
   std::vector<int> want;
   for (uint32_t e : experts) {
-    if (e >= 128) throw std::runtime_error("expert cache: bad expert id");
+    if (e >= static_cast<uint32_t>(experts_)) throw std::runtime_error("expert cache: bad expert id");
     bool dup = false;
     for (int w : want) dup |= w == static_cast<int>(e);
     if (!dup) want.push_back(e);
@@ -163,7 +228,7 @@ mx::array ExpertCache::ensure(int layer, const std::vector<uint32_t>& experts) {
     // One reader per (expert, tensor); the GPU is idle here (the caller just synchronized).
     std::vector<std::thread> th;
     for (auto [e, s] : loads)
-      for (int t = 0; t < 4; ++t)
+      for (size_t t = 0; t < L.src.size(); ++t)
         th.emplace_back([&, e = e, s = s, t] {
           auto& src = L.src[t];
           auto* dst = const_cast<uint8_t*>(L.buf[t].data<uint8_t>()) + s * src.bytes;
@@ -176,12 +241,12 @@ mx::array ExpertCache::ensure(int layer, const std::vector<uint32_t>& experts) {
         });
     for (auto& t : th) t.join();
     misses_ += loads.size();
-    for (int t = 0; t < 4; ++t) bytes_ += loads.size() * L.src[t].bytes;
+    for (auto& src : L.src) bytes_ += loads.size() * src.bytes;
     load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
-  std::vector<int32_t> table(128);
-  for (int e = 0; e < 128; ++e) table[e] = std::max(0, L.slot_of[e]);
-  return mx::array(table.data(), {128}, mx::int32);
+  std::vector<int32_t> table(experts_);
+  for (int e = 0; e < experts_; ++e) table[e] = std::max(0, L.slot_of[e]);
+  return mx::array(table.data(), {experts_}, mx::int32);
 }
 
 void ExpertCache::report() const {

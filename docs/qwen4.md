@@ -42,6 +42,12 @@ The MTP and no-MTP columns were measured side by side, alternating runs, on a ma
 busy with other work. An idle machine ran the no-MTP path at 78–79 tok/s, so read the gain, not
 the absolute numbers. A 4,075-token prompt read at 1,650 tok/s when idle.
 
+### Low-memory mode
+
+Under 32 GiB, or with too little memory free, the routed experts stay on disk and each layer
+keeps 32-160 of its 256 in memory: 8.3 GB at 76 slots (a 16 GB machine), 32 tok/s with MTP. See
+[low-memory mode](low-memory.md).
+
 ### MTP speculation
 
 The full checkpoint (`Qwen/Qwen4-35B-A3B`) has a one-layer MTP head that the 4-bit release

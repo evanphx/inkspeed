@@ -14,8 +14,9 @@ speculation on its own MTP head about 100 tok/s against mlx-lm's 62; see
 
 Like [ds4](https://github.com/antirez/ds4), inkspeed is one program for one model. It has an
 interactive chat, a one-shot mode and an OpenAI-compatible server, and a script downloads the
-weights separately. On machines with less than 24 GB of memory it switches to a low-memory mode
-on its own: about 40 tok/s in an 8 GB footprint.
+weights separately. On smaller machines it switches to a low-memory mode on its own, keeping
+only some experts in memory: Inkling under 24 GB, about 40 tok/s in an 8 GB footprint; Qwen4
+under 32 GB, about 32 tok/s in 8–9 GB.
 
 ## Use it
 

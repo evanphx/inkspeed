@@ -81,10 +81,17 @@ static std::string find_model(const std::string& flag) {
 
 // Keep the model's buffers resident (wired) so the OS cannot page them out between steps; under
 // memory pressure every decode step otherwise re-faults the experts it touches.
-static void wire_memory() {
+// pack: the model (its config.json picks the low-memory policy).
+static void wire_memory(const std::string& pack) {
   static bool done = false;
   if (done) return;
   done = true;
+  try {
+    auto config = nlohmann::json::parse(inkling::ModelFiles::at(pack).text("config.json"));
+    if (config.value("model_type", "") == "qwen4_moe") inkling::set_slot_policy(inkling::qwen4_slot_policy());
+  } catch (const std::exception&) {
+    // (no readable config: the loader reports it)
+  }
   if (inkling::expert_slots_requested()) {  // low-memory mode: no wiring, a small buffer cache
     mx::set_cache_limit(256ull << 20);
     return;
@@ -99,7 +106,7 @@ static void wire_memory() {
 }
 
 static Model load_model(const std::string& pack) {
-  wire_memory();
+  wire_memory(pack);
   auto t0 = clk::now();
   auto ck = Checkpoint::load(pack);
   Model m(ck);
@@ -261,7 +268,7 @@ static int cmd_generate(const std::string& pack, const std::string& prompt, int 
 static int cmd_speculate(const std::string& pack, const std::string& prompt, int max_new,
                          float temp, int depth, bool raw, bool quiet) {
   Tokenizer tok(pack);
-  wire_memory();
+  wire_memory(pack);
   auto t0 = clk::now();
   auto ck = Checkpoint::load(pack, /*include_draft=*/true);
   Model m(ck);
@@ -802,7 +809,7 @@ int main(int argc, char** argv) {
           return 2;
         }
       }
-      wire_memory();
+      wire_memory(pack);
       auto t0 = clk::now();
       auto engine = inkling::load_engine(pack, depth);
       auto& fmt = *engine->chat;
@@ -857,7 +864,7 @@ int main(int argc, char** argv) {
     if (cmd == "golden") {
       auto type = nlohmann::json::parse(inkling::ModelFiles::at(pack).text("config.json")).value("model_type", "");
       if (type == "qwen4_moe") {
-        wire_memory();
+        wire_memory(pack);
         return inkling::qwen4::golden(pack, args.empty() ? "golden/qwen4.safetensors" : args[0]);
       }
       return cmd_golden(pack, args.empty() ? "golden/golden.safetensors" : args[0]);

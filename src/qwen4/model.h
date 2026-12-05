@@ -17,6 +17,10 @@
 #include "engine.h"
 #include "mlx/mlx.h"
 
+namespace inkling {
+class ExpertCache;
+}
+
 namespace inkling::qwen4 {
 
 namespace mx = mlx::core;
@@ -79,6 +83,9 @@ class Model {
   void mtp_commit(LayerState& st, int kept, int rows) const;
 
   const Config& config() const { return cfg_; }
+  // Low-memory mode: experts kept per layer (0: all resident).
+  int expert_slots() const;
+  void report() const;
 
   struct QLinear {
     mx::array w = mx::array(0), s = mx::array(0), b = mx::array(0);
@@ -101,6 +108,8 @@ class Model {
   mx::array deltanet(int l, const mx::array& x, LayerState& st, bool tape) const;
   mx::array attention(const std::string& p, const mx::array& x, LayerState& st) const;
   mx::array moe(const std::string& p, const mx::array& x) const;
+  mx::array moe_batched(int l, const mx::array& x, const std::vector<uint32_t>& ids,
+                        std::vector<int> distinct, const mx::array& weights) const;
   mx::array ple(int l, const mx::array& h, const mx::array& ids, LayerState& st, bool tape) const;
   static void truncate_attention(LayerState& st, int drop, int ratio);
 
@@ -108,6 +117,7 @@ class Model {
   std::unordered_map<std::string, mx::array> w_;
   std::unique_ptr<NGramTable> ngram_;
   bool has_mtp_ = false;
+  std::unique_ptr<ExpertCache> experts_;  // low-memory mode
   mutable std::unordered_map<std::string, Fn> compiled_;
 };
 
@@ -120,6 +130,7 @@ class Runner : public inkling::Runner {
   Model& model() { return model_; }
 
  private:
+  size_t prefill_piece() const;
   int run_plain(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
                 RunStats& stats);
   int run_mtp(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,

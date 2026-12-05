@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "dispatch.h"
+#include "expert_cache.h"
 #include "files.h"
 #include "gputime.h"
 #include "weights.h"
@@ -366,10 +367,24 @@ Model::Model(const std::string& path) {
   auto index = json::parse(files.text("model.safetensors.index.json"))["weight_map"];
   std::set<std::string> shards;
   for (auto& [k, v] : index.items()) shards.insert(v.get<std::string>());
+  // Low-memory mode: the routed experts stay on disk, and an ExpertCache keeps some of each
+  // layer's in slots (docs/low-memory.md).
+  int slots = expert_slots_requested();
   for (auto& shard : shards) {
     auto [arrays, meta] = mx::load_safetensors(files.reader(shard));
-    for (auto& [k, a] : arrays)
-      if (k.find(".ngram_embedding.") == std::string::npos) w_.insert_or_assign(k, a);
+    for (auto& [k, a] : arrays) {
+      if (k.find(".ngram_embedding.") != std::string::npos) continue;
+      if (slots && k.find(".mlp.switch_mlp.") != std::string::npos) continue;
+      w_.insert_or_assign(k, a);
+    }
+  }
+  if (slots) {
+    std::vector<std::vector<std::string>> keys(cfg_.layers);
+    for (int l = 0; l < cfg_.layers; ++l)
+      for (auto* n : {"up_proj", "gate_proj", "down_proj"})  // (moe_fn's order)
+        for (auto* part : {".weight", ".scales", ".biases"})
+          keys[l].push_back("model.layers." + std::to_string(l) + ".mlp.switch_mlp." + n + part);
+    experts_ = std::make_unique<ExpertCache>(path, keys, cfg_.experts, slots);
   }
   if (cfg_.ple_layers.size() != 1) throw std::runtime_error("qwen4: one PLE layer expected");
   ngram_ = std::make_unique<NGramTable>(path, cfg_, cfg_.ple_layers[0], 0);
@@ -428,6 +443,12 @@ void Model::load_mtp(const std::string& path) {
 }
 
 Model::~Model() = default;
+
+int Model::expert_slots() const { return experts_ ? experts_->slots() : 0; }
+
+void Model::report() const {
+  if (experts_) experts_->report();
+}
 
 mx::array Model::get(const std::string& name) const {
   auto it = w_.find(name);
@@ -685,17 +706,34 @@ mx::array Model::attention(const std::string& p, const mx::array& x, LayerState&
   return qlinear(p + "o_proj")(mx::multiply(out, mx::sigmoid(gate)));
 }
 
-// MoE on [x, router, switch up/gate/down (w,s,b each), shared gate/up/down (w,s,b each),
-// shared gate (w,s,b)].
-static mx::array moe_fn(const Config& c, const std::vector<mx::array>& in) {
-  const auto& x = in[0];
+// The router: {top-k expert ids [1,S,K] (uint32), their weights}.
+static std::vector<mx::array> route_fn(const Config& c, const mx::array& x, const mx::array& router) {
+  int S = x.shape(1), K = c.top_k;
+  auto logits = mx::matmul(mx::astype(x, mx::float32), mx::transpose(router));
+  auto idx = mx::slice(mx::argpartition(mx::negative(logits), K - 1, -1), {0, 0, 0}, {1, S, K});
+  auto w = mx::softmax(mx::take_along_axis(logits, idx, -1), -1, /*precise=*/false);
+  return {idx, w};
+}
+
+// The shared expert, gated; in[at..]: shared gate/up/down (w,s,b each), shared gate (w,s,b).
+static mx::array shared_fn(const Config& c, const mx::array& x, const std::vector<mx::array>& in,
+                           size_t at) {
+  auto ql = [&](const mx::array& v, size_t i) {
+    return mx::quantized_matmul(v, in[i], in[i + 1], in[i + 2], true, c.group_size, c.bits, "affine");
+  };
+  auto shared = ql(mx::multiply(silu(ql(x, at)), ql(x, at + 3)), at + 6);
+  return mx::multiply(mx::sigmoid(ql(x, at + 9)), shared);
+}
+
+// The experts for routed ids `idx` (expert numbers, or slots in low-memory mode) with weights w,
+// plus the shared expert; in[at..] holds switch up/gate/down (w,s,b each), shared gate/up/down
+// (w,s,b each), shared gate (w,s,b).
+static mx::array experts_fn(const Config& c, const mx::array& x, const mx::array& idx,
+                            const mx::array& w, const std::vector<mx::array>& in, size_t at) {
   int S = x.shape(1), K = c.top_k;
   auto ql = [&](const mx::array& v, size_t i) {
     return mx::quantized_matmul(v, in[i], in[i + 1], in[i + 2], true, c.group_size, c.bits, "affine");
   };
-  auto logits = mx::matmul(mx::astype(x, mx::float32), mx::transpose(in[1]));
-  auto idx = mx::slice(mx::argpartition(mx::negative(logits), K - 1, -1), {0, 0, 0}, {1, S, K});
-  auto w = mx::softmax(mx::take_along_axis(logits, idx, -1), -1, /*precise=*/false);
   // SwitchGLU: rows sorted by expert when there are many (as mlx-lm does at >= 64 pairs)
   auto xe = mx::expand_dims(x, {-2, -3});  // [1,S,1,1,D]
   bool sort = idx.size() >= 64;
@@ -711,24 +749,140 @@ static mx::array moe_fn(const Config& c, const std::vector<mx::array>& in) {
     return gather_qmm_compat(v, in[i], in[i + 1], in[i + 2], std::nullopt, ri, c.group_size,
                              c.bits, "affine", sort);
   };
-  auto up = sw(2, xe), gt = sw(5, xe);
-  auto y = sw(8, mx::multiply(silu(gt), up));
+  auto up = sw(at, xe), gt = sw(at + 3, xe);
+  auto y = sw(at + 6, mx::multiply(silu(gt), up));
   if (sort) y = mx::unflatten(mx::take(y, inv, 0), 0, {1, S, K});
   y = mx::squeeze(y, -2);  // [1,S,K,D]
   auto routed = mx::astype(mx::sum(mx::multiply(y, mx::expand_dims(w, -1)), -2), x.dtype());
-  auto shared = ql(mx::multiply(silu(ql(x, 11)), ql(x, 14)), 17);
-  auto sg = mx::sigmoid(ql(x, 20));
-  return mx::add(routed, mx::multiply(sg, shared));
+  return mx::add(routed, shared_fn(c, x, in, at + 9));
+}
+
+// MoE on [x, router, switch up/gate/down (w,s,b each), shared gate/up/down (w,s,b each),
+// shared gate (w,s,b)].
+static mx::array moe_fn(const Config& c, const std::vector<mx::array>& in) {
+  auto r = route_fn(c, in[0], in[1]);
+  return experts_fn(c, in[0], r[0], r[1], in, 2);
+}
+
+// INKSPEED_ROUTELOG=path: each decode or verify MoE pass's routed experts, one line a pass:
+// "layer rows id id ..." (the MTP head is layer 40), as Inkling's; for bench/routesim.py.
+static std::vector<std::pair<int, mx::array>>* route_log() {
+  static auto* v = std::getenv("INKSPEED_ROUTELOG") ? new std::vector<std::pair<int, mx::array>>() : nullptr;
+  return v;
+}
+
+// Append the logged passes to the file (at the end of each run; truncated at the first).
+static void route_log_flush() {
+  auto* v = route_log();
+  if (!v || v->empty()) return;
+  static bool first = true;
+  FILE* f = fopen(std::getenv("INKSPEED_ROUTELOG"), first ? "w" : "a");
+  first = false;
+  for (auto& [layer, ex] : *v) {
+    auto e = mx::contiguous(mx::astype(ex, mx::uint32));
+    mx::eval(e);
+    fprintf(f, "%d %d", layer, int(e.size()) / 8);
+    for (size_t i = 0; i < e.size(); ++i) fprintf(f, " %u", e.data<uint32_t>()[i]);
+    fprintf(f, "\n");
+  }
+  fclose(f);
+  fprintf(stderr, "[routelog] %zu passes written\n", v->size());
+  v->clear();
+}
+
+// Low-memory mode, a piece that routes to more experts than a layer keeps: run the routed
+// experts in batches of at most `slots`, the resident ones first. Each batch is loaded, runs
+// only the (row, choice) pairs routed to it, and adds them into the output; the GPU finishes a
+// batch before the next one's loads overwrite slots.
+mx::array Model::moe_batched(int l, const mx::array& x, const std::vector<uint32_t>& ids,
+                             std::vector<int> distinct, const mx::array& weights) const {
+  const Config& c = cfg_;
+  int S = x.shape(1), D = x.shape(2), K = c.top_k, slots = experts_->slots();
+  std::stable_partition(distinct.begin(), distinct.end(), [&](int e) { return experts_->resident(l, e); });
+  auto x2 = mx::reshape(x, {S, 1, D});
+  auto w = mx::reshape(weights, {S * K});
+  auto out = mx::zeros({S, 1, D}, mx::float32);
+  for (size_t a = 0; a < distinct.size(); a += slots) {
+    std::vector<uint32_t> batch(distinct.begin() + a, distinct.begin() + std::min(distinct.size(), a + slots));
+    auto table = experts_->ensure(l, batch);
+    mx::eval(table);
+    const int32_t* slot_of = table.data<int32_t>();
+    std::vector<bool> in_batch(c.experts);
+    for (uint32_t e : batch) in_batch[e] = true;
+    // this batch's pairs, ordered by slot (gather_qmm's sorted form)
+    std::vector<std::pair<int32_t, int32_t>> pairs;  // (slot, pair index)
+    for (int i = 0; i < S * K; ++i)
+      if (in_batch[ids[i]]) pairs.push_back({slot_of[ids[i]], i});
+    std::sort(pairs.begin(), pairs.end());
+    int P = pairs.size();
+    std::vector<uint32_t> ri(P);
+    std::vector<int32_t> pair(P), row(P);
+    for (int i = 0; i < P; ++i) {
+      ri[i] = pairs[i].first;
+      pair[i] = pairs[i].second;
+      row[i] = pairs[i].second / K;
+    }
+    auto rows = mx::array(row.data(), {P}, mx::int32);
+    auto ria = mx::array(ri.data(), {P}, mx::uint32);
+    auto xb = mx::take(x2, rows, 0);  // [P,1,D]
+    auto sw = [&](int t, const mx::array& v) {
+      return gather_qmm_compat(v, experts_->buffer(l, t), experts_->buffer(l, t + 1),
+                               experts_->buffer(l, t + 2), std::nullopt, ria, c.group_size, c.bits,
+                               "affine", true);
+    };
+    auto up = sw(0, xb), gt = sw(3, xb);
+    auto y = sw(6, mx::multiply(silu(gt), up));  // [P,1,D]
+    auto wp = mx::reshape(mx::take(w, mx::array(pair.data(), {P}, mx::int32), 0), {P, 1, 1});
+    out = mx::scatter_add(out, rows, mx::expand_dims(mx::multiply(y, wp), 1), 0);
+    mx::eval(out);
+  }
+  return mx::astype(mx::reshape(out, {1, S, D}), x.dtype());
 }
 
 // p: the layer's "...mlp." prefix.
 mx::array Model::moe(const std::string& p, const mx::array& x) const {
+  if (route_log() && x.shape(1) <= 8) {
+    int layer = p.rfind("mtp.", 0) == 0 ? cfg_.layers : std::stoi(p.substr(std::string("model.layers.").size()));
+    auto logits = mx::matmul(mx::astype(x, mx::float32), mx::transpose(get(p + "gate.weight")));
+    auto idx = mx::slice(mx::argpartition(mx::negative(logits), cfg_.top_k - 1, -1), {0, 0, 0},
+                         {1, x.shape(1), cfg_.top_k});
+    mx::async_eval(idx);  // (not part of the step's output: otherwise it would keep the graph)
+    route_log()->push_back({layer, idx});
+  }
+  const Config& c = cfg_;
+  if (experts_ && p.rfind("model.layers.", 0) == 0) {
+    // Low-memory mode: route, let the CPU see the routed experts and load the missing ones into
+    // slots, then run the experts on slot numbers.
+    int l = std::stoi(p.substr(std::string("model.layers.").size()));
+    auto r = run_fn("router", [&c](const std::vector<mx::array>& in) {
+      return route_fn(c, in[0], in[1]);
+    }, {x, get(p + "gate.weight")});
+    auto routed = mx::contiguous(r[0]);  // (a slice of the partition: strided for several rows)
+    mx::eval(routed);
+    std::vector<uint32_t> ids(routed.data<uint32_t>(), routed.data<uint32_t>() + routed.size());
+    std::vector<mx::array> shared_w;
+    for (auto* n : {"shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert.down_proj",
+                    "shared_expert_gate"})
+      for (auto* part : {".weight", ".scales", ".biases"}) shared_w.push_back(get(p + n + part));
+    std::vector<bool> seen(cfg_.experts);
+    std::vector<int> distinct;
+    for (uint32_t e : ids)
+      if (!seen[e]) seen[e] = true, distinct.push_back(e);
+    if (static_cast<int>(distinct.size()) > experts_->slots())
+      return mx::add(moe_batched(l, x, ids, distinct, r[1]), shared_fn(c, x, shared_w, 0));
+    auto slot = mx::astype(mx::take(experts_->ensure(l, ids), r[0]), mx::uint32);
+    std::vector<mx::array> in{x, slot, r[1]};
+    for (int t = 0; t < 9; ++t) in.push_back(experts_->buffer(l, t));
+    in.insert(in.end(), shared_w.begin(), shared_w.end());
+    return run_fn("moe_slots", [&c](const std::vector<mx::array>& in) {
+      return std::vector<mx::array>{experts_fn(c, in[0], in[1], in[2], in, 3)};
+    }, in)[0];
+  }
   std::vector<mx::array> in{x, get(p + "gate.weight")};
   for (auto* n : {"switch_mlp.up_proj", "switch_mlp.gate_proj", "switch_mlp.down_proj",
                   "shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert.down_proj",
                   "shared_expert_gate"})
     for (auto* part : {".weight", ".scales", ".biases"}) in.push_back(get(p + n + part));
-  const Config& c = cfg_;
   return run_fn("moe", [&c](const std::vector<mx::array>& in) {
     return std::vector<mx::array>{moe_fn(c, in)};
   }, in)[0];
@@ -879,6 +1033,15 @@ void Model::mtp_commit(LayerState& st, int kept, int rows) const {
 
 // ---------------------------------------------------------------------------------------------
 
+// Prompt piece size: mlx-lm's 2048 (INKSPEED_PREFILL=N). Low-memory mode: 1024. A piece that
+// routes to more experts than a layer keeps runs them in batches (moe_batched), so each piece
+// reads a layer's experts about once; smaller pieces peak lower but read more (a 4K prompt at 76
+// slots: 512 rows 8.6 GB peak / 85 GB read, 1024 9.2 / 54, 2048 10.1 / 45).
+size_t Runner::prefill_piece() const {
+  if (const char* e = std::getenv("INKSPEED_PREFILL")) return std::max(1, std::atoi(e));
+  return model_.expert_slots() ? 1024 : 2048;
+}
+
 Runner::Runner(const std::string& path) : model_(path) {
   use_mtp_ = model_.has_mtp();
   // Warm up: compile the decode functions (and the Metal kernels) now, on a throwaway context,
@@ -906,6 +1069,13 @@ void Runner::reset() {
 
 int Runner::run(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
                 RunStats& stats) {
+  struct Flush {
+    const Model& m;
+    ~Flush() {
+      route_log_flush();
+      if (std::getenv("INKSPEED_TIMING")) m.report();
+    }
+  } flush{model_};
   // INKSPEED_CHECK=1 (greedy, fresh context): afterwards, read the whole text again in one pass
   // and check that each emitted token was the target's choice (or a near-tie).
   static bool check = std::getenv("INKSPEED_CHECK") != nullptr;
@@ -992,7 +1162,7 @@ int Runner::run_mtp(const std::vector<int>& feed, float temp, const std::functio
   };
 
   auto t0 = clk::now();
-  static size_t piece_n = std::getenv("INKSPEED_PREFILL") ? std::atoi(std::getenv("INKSPEED_PREFILL")) : 2048;
+  size_t piece_n = prefill_piece();
   std::optional<mx::array> y;
   for (size_t a = 0; a < feed.size(); a += piece_n) {
     std::vector<int> piece(feed.begin() + a, feed.begin() + std::min(feed.size(), a + piece_n));
@@ -1091,11 +1261,11 @@ int Runner::run_plain(const std::vector<int>& feed, float temp, const std::funct
   };
   auto t0 = clk::now();
   // Prompts in pieces (mlx-lm's prefill step is 2048 tokens; INKSPEED_PREFILL=N).
-  static size_t piece_n = std::getenv("INKSPEED_PREFILL") ? std::atoi(std::getenv("INKSPEED_PREFILL")) : 2048;
+  size_t piece_n = prefill_piece();
   std::optional<mx::array> y;
   for (size_t a = 0; a < feed.size(); a += piece_n) {
     std::vector<int> piece(feed.begin() + a, feed.begin() + std::min(feed.size(), a + piece_n));
-    auto logits = model_.forward(piece, st_);
+    auto logits = model_.run(mx::array(piece.data(), {int(piece.size())}, mx::int32), st_, false, true).logits;
     if (a + piece_n >= feed.size()) y = sample(logits);
     std::vector<mx::array> keep{logits};
     for (auto& s : st_) {

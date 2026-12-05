@@ -1,5 +1,19 @@
+"""Expert-cache hit rates from INKSPEED_ROUTELOG traces.
+
+    python3 bench/routesim.py [--mb MB] [--sizes 8,16,...] trace:name:steps ...
+
+--mb is one expert's size (Inkling: 4.48, NVFP4 with scales; Qwen4: 1.77, 4-bit affine);
+--sizes the slots a layer to try.
+"""
 import sys, collections
 MB = 4.48  # one expert: gate/up + down, NVFP4 with scales
+SIZES = (8, 16, 24, 32, 48, 64, 96)
+args = sys.argv[1:]
+while args and args[0].startswith("--"):
+    flag, val = args[0], args[1]
+    args = args[2:]
+    if flag == "--mb": MB = float(val)
+    elif flag == "--sizes": SIZES = tuple(int(x) for x in val.split(","))
 def load(path):
     v = []
     for line in open(path):
@@ -63,10 +77,10 @@ def stats(trace, name, tokens):
                 for x in s: lru.move_to_end(x)
         return miss / acc, miss
     print(f"  {'C':>4} {'mem GB':>7} | {'LRU hit':>8} {'MB/step':>8} | {'static hit':>10} | {'optimal hit':>11} {'MB/step':>8}")
-    for C in (8, 16, 24, 32, 48, 64, 96):
+    for C in SIZES:
         m_l, n_l = run(C, "lru"); m_s, _ = run(C, "static"); m_b, n_b = run(C, "belady")
-        print(f"  {C:4d} {24*C*MB/1e3:7.1f} | {100*(1-m_l):7.1f}% {n_l*MB/tokens:8.0f} | {100*(1-m_s):9.1f}% | "
+        print(f"  {C:4d} {len(layers)*C*MB/1e3:7.1f} | {100*(1-m_l):7.1f}% {n_l*MB/tokens:8.0f} | {100*(1-m_s):9.1f}% | "
               f"{100*(1-m_b):10.1f}% {n_b*MB/tokens:8.0f}")
 
-for path, name, tokens in [(a.split(':')[0], a.split(':')[1], int(a.split(':')[2])) for a in sys.argv[1:]]:
+for path, name, tokens in [(a.split(':')[0], a.split(':')[1], int(a.split(':')[2])) for a in args]:
     stats(load(path), name, tokens)

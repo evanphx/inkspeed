@@ -72,12 +72,12 @@ Environment knobs:
 | `INKSPEED_NORM_NT`, `INKSPEED_ACT_NT`, `INKSPEED_READ_P_NT` | threads per row for the norm (768), activation (576) and message read (768) |
 | `INKSPEED_DRAFT_BITS=8\|4\|16`, `INKSPEED_DRAFT_MMA=0` | drafter block weights (8-bit through the matrix-unit product by default) |
 | `INKSPEED_MMA_CT`, `INKSPEED_MMA_STEPS` | matrix-unit product: column tiles a simdgroup (1), 64-wide K steps a simdgroup (~9) |
-| `INKSPEED_LOWMEM=1\|0`, `INKSPEED_EXPERT_SLOTS=N` | **low-memory mode**: on by itself on small machines ([low-memory mode](low-memory.md)); force it on (48 experts a layer) or off, or pick N |
+| `INKSPEED_LOWMEM=1\|0`, `INKSPEED_EXPERT_SLOTS=N` | **low-memory mode**: on by itself on small machines ([low-memory mode](low-memory.md)); force it on (Inkling 48 experts a layer, Qwen4 96) or off, or pick N |
 | `INKSPEED_ASSUME_MEM_GB=N` | pretend the machine has N GB (to test the automatic low-memory choice) |
-| `INKSPEED_ROUTELOG=path` | write every visit's routed experts (for `bench/routesim.py`) |
+| `INKSPEED_ROUTELOG=path` | write every visit's routed experts (for `bench/routesim.py`; Qwen4: decode and verify passes, `--mb 1.77`) |
 | `INKSPEED_CHUNK_PREFILL=N` | prefill in N-row pieces (1-8) of the fused path, as low-memory mode does (diagnostic) |
 | `INKSPEED_GOLDEN_ROWS=1` | `golden`: KL and argmax match for every prompt row (Qwen4: by 512-row stretch) |
-| `INKSPEED_PREFILL=N` | Qwen4: prompt piece size (default 2048, as mlx-lm) |
+| `INKSPEED_PREFILL=N` | Qwen4: prompt piece size (default 2048, as mlx-lm; low-memory mode 1024) |
 | `INKSPEED_NODES=1` | Qwen4: a decode step's ops by primitive (`profile` has it for Inkling) |
 | `INKSPEED_MTP=0` | Qwen4: no MTP speculation (the plain, bit-exact decode path) |
 | `INKSPEED_CHECK=1` | Qwen4, greedy: read the finished text again in one pass and count emitted tokens that weren't its top choice |

@@ -30,10 +30,13 @@ dist-full: all
 
 # (checkspec's "kept 4/4 ... argmax DIFFERENT" is a known bf16 near-tie between verify rows and
 # single steps; its rollback-exactness lines are what must read max|d| = 0.)
+# Inkling's checks (./inkling2-mini, else MTPLX's copy; INKLING=path for another)
+INKLING ?= $(firstword $(wildcard inkling2-mini) $(HOME)/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed)
+
 check: all
-	./inkspeed golden
-	-./inkspeed checkspec
-	./inkspeed checkprefix
+	./inkspeed golden -m $(INKLING)
+	-./inkspeed checkspec -m $(INKLING)
+	./inkspeed checkprefix -m $(INKLING)
 
 clean:
 	rm -rf build dist inkspeed inkspeed-server
