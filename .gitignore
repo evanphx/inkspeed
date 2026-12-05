@@ -11,3 +11,4 @@ dist/
 /inkspeed-server
 /inkling2-mini
 /models/
+/.venv-qwen4/
