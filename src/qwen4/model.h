@@ -45,6 +45,10 @@ struct LayerState {
   int offset = 0;                              // tokens seen
   std::optional<mx::array> ple_conv;           // PLE: conv tail [1,9,8192]
   std::optional<mx::array> ple_prev;           // PLE: the last ngram-1 token ids [ngram-1]
+  // A verify step's tape (forward with tape = true), for Model::commit to keep fewer rows:
+  std::optional<mx::array> conv_full;          // DeltaNet: conv tail + the step's rows
+  std::optional<mx::array> rec_tape;           // DeltaNet: the state after each row [S,1,32,128,128]
+  std::optional<mx::array> ple_full, ple_ids;  // PLE: conv tail + rows; previous ids + the step's
 };
 
 class NGramTable;
@@ -57,6 +61,23 @@ class Model {
   // logits [1,T,V] for the token ids [T] (int32; may still be computing on the GPU)
   mx::array forward(const mx::array& ids, std::vector<LayerState>& st) const;
   mx::array forward(const std::vector<int>& ids, std::vector<LayerState>& st) const;
+
+  struct Out {
+    mx::array logits;  // [1,T,V], or [1,1,V] with last_only
+    mx::array hidden;  // [1,T,hc*hidden]: the streams before the final mix (the MTP's input)
+  };
+  // tape: record what commit() needs to keep fewer than all T rows (a verify step).
+  Out run(const mx::array& ids, std::vector<LayerState>& st, bool tape, bool last_only) const;
+  // Keep the first `kept` of the last taped step's `rows` rows.
+  void commit(std::vector<LayerState>& st, int kept, int rows) const;
+
+  // The MTP head (mtp.safetensors; tools/fetch_qwen4_mtp.py): one more attention layer that
+  // reads the streams at position t and the token at t+1, and predicts the token at t+2.
+  bool has_mtp() const { return has_mtp_; }
+  Out mtp(const mx::array& hidden, const mx::array& ids, LayerState& st) const;
+  // Keep the first `kept` of the MTP's last `rows` rows.
+  void mtp_commit(LayerState& st, int kept, int rows) const;
+
   const Config& config() const { return cfg_; }
 
   struct QLinear {
@@ -75,14 +96,18 @@ class Model {
   std::vector<mx::array> mix(const std::string& p, const mx::array& h) const;
   std::vector<mx::array> inject_mix(const std::string& p, const mx::array& h, const mx::array& x,
                                     const mx::array& inject, bool final) const;
-  mx::array deltanet(int l, const mx::array& x, LayerState& st) const;
-  mx::array attention(int l, const mx::array& x, LayerState& st) const;
-  mx::array moe(int l, const mx::array& x) const;
-  mx::array ple(int l, const mx::array& h, const mx::array& ids, LayerState& st) const;
+  void load_mtp(const std::string& path);
+  mx::array embed(const mx::array& ids) const;
+  mx::array deltanet(int l, const mx::array& x, LayerState& st, bool tape) const;
+  mx::array attention(const std::string& p, const mx::array& x, LayerState& st) const;
+  mx::array moe(const std::string& p, const mx::array& x) const;
+  mx::array ple(int l, const mx::array& h, const mx::array& ids, LayerState& st, bool tape) const;
+  static void truncate_attention(LayerState& st, int drop, int ratio);
 
   Config cfg_;
   std::unordered_map<std::string, mx::array> w_;
   std::unique_ptr<NGramTable> ngram_;
+  bool has_mtp_ = false;
   mutable std::unordered_map<std::string, Fn> compiled_;
 };
 
@@ -95,8 +120,19 @@ class Runner : public inkling::Runner {
   Model& model() { return model_; }
 
  private:
+  int run_plain(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+                RunStats& stats);
+  int run_mtp(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+              RunStats& stats);
+
   Model model_;
   std::vector<LayerState> st_;
+  bool use_mtp_ = false;
+  // The MTP's context state, and the main model's stream rows it hasn't read yet. Row i pairs
+  // with the token after it: pend_tok_[i], or for the last row the next token to be fed.
+  LayerState mst_;
+  std::optional<mx::array> pend_h_;
+  std::vector<int> pend_tok_;
 };
 
 // `inkspeed golden` for Qwen4: compare against tools/qwen4_golden.py's mlx-lm run.

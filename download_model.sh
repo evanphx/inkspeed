@@ -2,7 +2,8 @@
 # Download model weights inkspeed runs from Hugging Face.
 #
 #   ./download_model.sh [inkling]   # Inkling 2 Mini (MTPLX Bare-Speed pack), 15.7 GB -> ./inkling2-mini
-#   ./download_model.sh qwen4       # Qwen4-35B-A3B (mlx-community 4-bit, text), 31.3 GB -> ./qwen4-35b-a3b
+#   ./download_model.sh qwen4       # Qwen4-35B-A3B (mlx-community 4-bit, text), 31.3 GB, plus its
+#                                   # MTP head from Qwen's repo, 1.7 GB -> ./qwen4-35b-a3b
 #   INKSPEED_MODEL_DIR=/Volumes/ssd/models ./download_model.sh ...
 #
 # Run it again to resume an interrupted download. Every file is checked against the SHA-256 below,
@@ -97,6 +98,10 @@ echo "$FILES" | while read -r sum file; do
 done
 # The model card (license and attribution); not checksummed, not needed to run.
 [ -f "$DEST/README.md" ] || fetch "https://huggingface.co/$REPO/resolve/$REV/README.md" "$DEST/README.md" || true
+# Qwen4: the MTP head (speculative decoding), which the 4-bit release leaves out.
+if [ "$LINK" = "qwen4-35b-a3b" ]; then
+  python3 -I "$ROOT/tools/fetch_qwen4_mtp.py" "$DEST"
+fi
 
 ln -sfn "$DEST" "$ROOT/$LINK"
 echo "ready: $ROOT/$LINK -> $DEST"

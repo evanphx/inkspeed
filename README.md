@@ -2,8 +2,9 @@
 
 A fast local runner for **Inkling 2 Mini** on Apple Silicon. It's a C++ port of
 [MTPLX](https://mtplx.com)'s model, built on MLX's C++ API, with its own Metal kernels for
-decode and speculative decoding. It also runs **Qwen4-35B-A3B**: bit-exact with mlx-lm and 27% faster
-(79 vs 62 tok/s), with speculation still to come; see [docs/qwen4.md](docs/qwen4.md). Inkling 2 Mini on an M3 Ultra:
+decode and speculative decoding. It also runs **Qwen4-35B-A3B**: bit-exact with mlx-lm, and with
+speculation on its own MTP head about 100 tok/s against mlx-lm's 62; see
+[docs/qwen4.md](docs/qwen4.md). Inkling 2 Mini on an M3 Ultra:
 
 | engine | code tok/s | prose tok/s |
 |---|---|---|
@@ -28,8 +29,8 @@ make                  # builds MLX (third_party/mlx, a few minutes the first tim
 ./download_model.sh   # 15.7 GB from Hugging Face (checksummed, resumable); links ./inkling2-mini
 ```
 
-For Qwen4-35B-A3B, run `./download_model.sh qwen4` (31.3 GB, linked as `./qwen4-35b-a3b`) and
-pass `-m ./qwen4-35b-a3b`. Its thinking effort is `off`, `low`, `high` or `xhigh`.
+For Qwen4-35B-A3B, run `./download_model.sh qwen4` (31.3 GB, plus 1.7 GB for the MTP head that
+speculation uses; linked as `./qwen4-35b-a3b`) and pass `-m ./qwen4-35b-a3b`. Its thinking effort is `off`, `low`, `high` or `xhigh`.
 
 MLX is built from source at the version MTPLX uses and linked into the binary. To use
 Homebrew's MLX instead, run `brew install mlx` and then `make MLX=brew`. That route needs no

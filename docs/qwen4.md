@@ -6,8 +6,8 @@ picks the model from its `config.json`.
 ## Status
 
 Phases 1–4 are done: the model interface, the tokenizer and chat encoding, the reference port,
-and integration. Speed (phase 5) is in progress: decode is pipelined and fused, and MTP
-speculation hasn't started.
+and integration. Speed (phase 5) is in progress: decode is pipelined and fused, and speculates
+with the model's own MTP head.
 
 - **Tokenizer:** 11 of 11 test strings tokenize exactly as Hugging Face's tokenizer does.
 - **Chat encoding:** 6 of 6 conversations render token for token as the reference encoder
@@ -23,18 +23,63 @@ speculation hasn't started.
     path (`tools/qwen4_golden.py --dense`); its fused sparse kernel rounds differently.
 - **The fused decode path is bit-exact as well** on MLX 0.32.4.
 - **Default build (MLX 0.32.2):** close but not exact against the reference: prompt argmax
-  86.7%, mean KL 0.028; decode 93.8%, 0.024.
+  86.7%, mean KL 0.028; decode 93.8%, 0.024 on the unfused path (`INKSPEED_FAST=0`), 90.6%, 0.063
+  on the fused one.
   - The cause is the `quantized_matmul` rounding change after 0.32.2 (see findings).
   - Inkling needs 0.32.2 to be exact with MTPLX, and Qwen4 needs 0.32.4 or later to be exact
     with mlx-lm.
 - **Chat, `-p` and the server all work**, including streaming, tool calls and multi-turn cache
   reuse.
 
-| decode (M3 Ultra) | inkspeed | mlx-lm (PR #2140) |
-|---|---|---|
-| short context | 78–79 tok/s | 62 tok/s |
-| 4.3K-token context | 63 tok/s (prompt read at 1,650 tok/s) | |
-| peak memory | about 20 GB + KV (the n-gram table stays on disk) | 31.5 GB |
+| decode (M3 Ultra) | inkspeed, MTP | inkspeed, no MTP | mlx-lm (PR #2140) |
+|---|---|---|---|
+| short context, greedy | 102 tok/s | 75 tok/s | 62 tok/s |
+| short context, temp 1 | 84 tok/s | 67 tok/s | |
+| 4.3K-token context, greedy | 75 tok/s | 61 tok/s | |
+| peak memory | about 20.2 GB + KV (the n-gram table stays on disk) | 19.7 GB | 31.5 GB |
+
+The MTP and no-MTP columns were measured side by side, alternating runs, on a machine that was
+busy with other work. An idle machine ran the no-MTP path at 78–79 tok/s, so read the gain, not
+the absolute numbers. A 4,075-token prompt read at 1,650 tok/s when idle.
+
+### MTP speculation
+
+The full checkpoint (`Qwen/Qwen4-35B-A3B`) has a one-layer MTP head that the 4-bit release
+drops. `tools/fetch_qwen4_mtp.py` takes its 31 tensors (1.7 GB, bf16) out of three shards with
+HTTP range requests, and `download_model.sh qwen4` runs it. inkspeed quantizes them at load as
+mlx-lm prepares the main model: `1 + w` norms, the block inject merged into the mix's down
+projection, the experts split into gate and up, and 4-bit, groups of 64, for every linear but
+the router. `INKSPEED_MTP=0` turns it off.
+
+- **The head, from vLLM's `qwen4_exp/nvidia/mtp.py`.** It reads the main model's four streams at
+  position t, before the final mix, normed as one 8,192-wide row and each projected by
+  `fc_hidden`. It also reads the embedding of the token at t+1, normed and projected by
+  `fc_embedding`, which is added to every stream with weight 1. Then one QSA layer with its own
+  indexer and MoE, and a final mixer into the shared `lm_head`. It keeps its own KV cache over
+  every position, prompt included.
+- **One guess a round.** Each round verifies [last token, guess]. Greedy guesses are right 91% of
+  the time on short prompts (1.91 tokens a round), 88% at temp 1, and 76% at 4K context.
+  - Sampled, a guess g is kept with probability p(g), and a rejected row resamples from p
+    without g, so the output follows the model's distribution exactly.
+- **Rollback.** A verify step records, for each DeltaNet layer, the state after every row: the
+  gated-delta kernel's `Tape` mode, 2 MB a row a layer. It also records the conv inputs, and the
+  PLE layer's conv rows and ids. A rejected guess then costs slices: `Model::commit` keeps the
+  first row's state, and the attention caches and indexer block keys are cut back.
+- **Pipelined.** The next guess is queued on the GPU before the CPU reads the verify. The MTP
+  reads both verify rows, (streams at the last token, target token 0) and (streams at the guess,
+  target token 1). The right row's prediction is picked on the GPU, and a wrong guess's MTP row
+  is dropped afterwards.
+- **Checked.** `INKSPEED_CHECK=1` reads the finished text again in one pass and counts the emitted
+  tokens that weren't that pass's top choice. MTP and plain decoding come out alike: 9 of 312 vs
+  5 of 311, and 8 of 700 vs 11 of 700 on short prompts; 12 of 300 each at 4K context. All are
+  near-ties, with logit gaps of 1.5 or less.
+  - The verify reads two rows through MLX's matrix kernels, which round differently from the
+    one-row kernels. So greedy text with MTP can part from greedy text without it at a near-tie.
+    `golden` and `INKSPEED_MTP=0` keep the bit-exact path.
+
+Known issue: on a busy GPU, a 2,048-row prompt piece can outlast macOS's GPU watchdog ("GPU
+Timeout Error"). This happens with or without MTP. `INKSPEED_PREFILL=512` avoids it, at about
+12% slower prompt reading.
 
 How decode got from 45–52 to 79 tok/s:
 - **Fused decode functions.** `mx::compile` runs the stream mixes (fused with the add-back of
@@ -87,9 +132,12 @@ Where a step goes now (`INKSPEED_TIMING`, `INKSPEED_GPUTIME=peek`, `INKSPEED_NOD
 
 ## Next: speed
 
-1. **MTP speculation.** Fetch the MTP head (below), and tape the DeltaNet state for rollback.
-2. **Fewer ops per step:** custom kernels for the stream mixes, router, norms and attention
-   glue, along the lines of Inkling's `src/fast.cpp`.
+1. **Fewer ops per step:** custom kernels for the stream mixes, router, norms and attention
+   glue, along the lines of Inkling's `src/fast.cpp`. A round is about 1.3 ms of graph building
+   and 17–18 ms of waiting, much of it encoding about 9,000 ops for the verify and the MTP.
+2. **Two guesses a round:** run the MTP head again on its own streams, as vLLM does. Worth it if
+   the second guess is right often enough to pay for a third verify row and another MTP step.
+3. **Smaller prompt pieces under load**, or a split per stage, for the watchdog issue above.
 
 ## Expectations
 
@@ -115,11 +163,7 @@ Where a step goes now (`INKSPEED_TIMING`, `INKSPEED_GPUTIME=peek`, `INKSPEED_NOD
 
 - **The reference environment.** Running mlx-lm from PR #2140 needs installing that unmerged
   branch, with MLX 0.32.5, into a separate venv. That needs the owner's go-ahead.
-- **MTP weights.** `Qwen/Qwen4-35B-A3B` keeps the MTP head in shards 31–33, as 31 `mtp.*`
-  tensors.
-  - It is one full layer: `fc_embedding` and `fc_hidden` input projections with their norms,
-    QSA attention with an indexer, its own 256-expert MoE plus a shared expert, and
-    hyper-connections. That is about 2B parameters: 4 GB in bf16, about 1.1 GB at 4 bits.
-  - safetensors headers give byte offsets, so HTTP range requests can fetch just these tensors
-    without the three 4 GB shards.
+- **MTP weights** are resolved: `Qwen/Qwen4-35B-A3B` keeps the MTP head in shards 31–33, as 31
+  `mtp.*` tensors. It is one layer with its own 256-expert MoE, about 0.85B parameters: 1.7 GB
+  in bf16, about 0.5 GB at 4 bits. See "MTP speculation" above.
 - **Router scoring** is resolved: softmax over the top-k logits, from mlx-lm.

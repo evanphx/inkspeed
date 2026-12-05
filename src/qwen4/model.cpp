@@ -132,22 +132,32 @@ const char* kGatedDeltaSource = R"(
           y += Hv * Dv;
           g_ += Hv;
           beta_ += Hv;
+          if (Tape) {  // the state after every row: [T, B*Hv, Dv, Dk]
+            for (int i = 0; i < values_per_lane; ++i) o_state[i] = static_cast<StT>(state[i]);
+            o_state += NS * Dv * Dk;
+          }
         }
-        for (int i = 0; i < values_per_lane; ++i) o_state[i] = static_cast<StT>(state[i]);
+        if (!Tape)
+          for (int i = 0; i < values_per_lane; ++i) o_state[i] = static_cast<StT>(state[i]);
 )";
 
+// tape: the second output is the state after each row, [T, ...state shape], instead of the last.
 std::pair<mx::array, mx::array> gated_delta(const mx::array& q, const mx::array& k,
                                             const mx::array& v, const mx::array& g,
-                                            const mx::array& beta, const mx::array& state) {
+                                            const mx::array& beta, const mx::array& state,
+                                            bool tape = false) {
   int T = q.shape(1), Hk = q.shape(2), Hv = v.shape(2), Dv = v.shape(3);
   static Kernel kernel = mx::fast::metal_kernel("qwen4_gated_delta",
                                                 {"q", "k", "v", "g", "beta", "state_in", "T"},
                                                 {"y", "state_out"}, kGatedDeltaSource);
+  auto st_shape = state.shape();
+  if (tape) st_shape.insert(st_shape.begin(), T);
   auto out = kernel({q, k, v, g, beta, state, mx::array(T)},
-                    {{1, T, Hv, Dv}, state.shape()}, {q.dtype(), state.dtype()},
+                    {{1, T, Hv, Dv}, st_shape}, {q.dtype(), state.dtype()},
                     {32, Dv / 8, Hv}, {32, 2, 1},
                     {{"InT", q.dtype()}, {"StT", state.dtype()}, {"Dk", 128}, {"Dv", Dv},
-                     {"Hk", Hk}, {"Hv", Hv}});
+                     {"Hk", Hk}, {"Hv", Hv}, {"NS", static_cast<int>(state.size() / (Dv * 128))},
+                     {"Tape", tape}});
   return {out[0], out[1]};
 }
 
@@ -363,6 +373,58 @@ Model::Model(const std::string& path) {
   }
   if (cfg_.ple_layers.size() != 1) throw std::runtime_error("qwen4: one PLE layer expected");
   ngram_ = std::make_unique<NGramTable>(path, cfg_, cfg_.ple_layers[0], 0);
+  const char* e = std::getenv("INKSPEED_MTP");
+  if (files.exists("mtp.safetensors") && !(e && std::string(e) == "0")) load_mtp(path);
+}
+
+// Qwen's bf16 MTP tensors, prepared as mlx-lm's sanitize and convert prepare the main model's:
+// `1 + w` norms, the block inject merged into the mix's down projection, the experts split into
+// gate and up, and every linear but the router quantized (4 bits, groups of 64).
+void Model::load_mtp(const std::string& path) {
+  auto [raw, meta] = mx::load_safetensors(ModelFiles::at(path).reader("mtp.safetensors"));
+  auto ends = [](const std::string& k, const std::string& tail) {
+    return k.size() >= tail.size() && k.compare(k.size() - tail.size(), tail.size(), tail) == 0;
+  };
+  auto put = [&](const std::string& k, mx::array v) {
+    mx::eval(v);
+    w_.insert_or_assign(k, v);
+  };
+  auto quant = [&](const std::string& p, const mx::array& v) {
+    auto q = mx::quantize(v, cfg_.group_size, cfg_.bits);
+    mx::eval(q);
+    w_.insert_or_assign(p + ".weight", q[0]);
+    w_.insert_or_assign(p + ".scales", q[1]);
+    w_.insert_or_assign(p + ".biases", q[2]);
+  };
+  for (auto& [k, v] : raw) {
+    if (ends(k, "block_inject_weight.weight")) continue;  // (merged below)
+    bool norm = false;
+    for (auto* n : {"pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight", "hc_norm.weight",
+                    "q_norm.weight", "k_norm.weight", "q_layernorm.weight", "k_layernorm.weight"})
+      norm |= ends(k, n);
+    if (norm) {
+      put(k, mx::add(v, mx::array(1.0f, v.dtype())));
+    } else if (ends(k, "mlp.gate.weight")) {
+      put(k, v);
+    } else if (ends(k, "experts.gate_up_proj")) {
+      auto base = k.substr(0, k.size() - std::string("experts.gate_up_proj").size());
+      int mid = v.shape(1) / 2;
+      quant(base + "switch_mlp.gate_proj", mx::slice(v, {0, 0, 0}, {v.shape(0), mid, v.shape(2)}));
+      quant(base + "switch_mlp.up_proj", mx::slice(v, {0, mid, 0}, {v.shape(0), 2 * mid, v.shape(2)}));
+    } else if (ends(k, "experts.down_proj")) {
+      quant(k.substr(0, k.size() - std::string("experts.down_proj").size()) + "switch_mlp.down_proj", v);
+    } else if (ends(k, "input_mix_weight_down.weight")) {
+      auto p = k.substr(0, k.size() - std::string("input_mix_weight_down.weight").size());
+      auto inject = raw.find(p + "block_inject_weight.weight");
+      quant(p + "input_mix_weight_down",
+            inject == raw.end() ? v : mx::concatenate({v, inject->second}, 0));
+    } else if (ends(k, ".weight")) {
+      quant(k.substr(0, k.size() - 7), v);
+    } else {
+      throw std::runtime_error("qwen4: unexpected MTP tensor " + k);
+    }
+  }
+  has_mtp_ = true;
 }
 
 Model::~Model() = default;
@@ -471,7 +533,9 @@ std::vector<mx::array> Model::inject_mix(const std::string& p, const mx::array& 
 
 // DeltaNet on [x, conv tail, state, in_proj_qkv/z/b/a (w,s,b each), conv1d, A_log, dt_bias,
 // norm, out_proj (w,s,b)] -> {out, conv tail, state}.
-static std::vector<mx::array> deltanet_fn(const Config& c, const std::vector<mx::array>& in) {
+// tape: {out, conv tail + rows, the state after each row}.
+static std::vector<mx::array> deltanet_fn(const Config& c, const std::vector<mx::array>& in,
+                                          bool tape) {
   const auto& x = in[0];
   int S = x.shape(1), nk = c.lin_k_heads, nv = c.lin_v_heads, dk = c.lin_k_dim, dv = c.lin_v_dim,
       K = c.conv_k;
@@ -500,14 +564,14 @@ static std::vector<mx::array> deltanet_fn(const Config& c, const std::vector<mx:
   auto sp = mx::add(a, in[17]);
   auto softplus = mx::logaddexp(sp, mx::zeros_like(sp));
   auto g = mx::exp(mx::multiply(mx::negative(A), softplus));
-  auto [y, new_rec] = gated_delta(q, k, v, g, beta, in[2]);
+  auto [y, new_rec] = gated_delta(q, k, v, g, beta, in[2], tape);
   // gated RMSNorm (sigmoid gate), then out_proj
   auto normed = mx::fast::rms_norm(y, in[18], c.eps);
   auto gated = mx::astype(mx::multiply(normed, mx::sigmoid(mx::astype(z, mx::float32))), y.dtype());
-  return {ql(mx::reshape(gated, {1, S, nv * dv}), 19), conv_tail, new_rec};
+  return {ql(mx::reshape(gated, {1, S, nv * dv}), 19), tape ? conv_in : conv_tail, new_rec};
 }
 
-mx::array Model::deltanet(int l, const mx::array& x, LayerState& st) const {
+mx::array Model::deltanet(int l, const mx::array& x, LayerState& st, bool tape) const {
   std::string p = "model.layers." + std::to_string(l) + ".linear_attn.";
   int conv_dim = cfg_.lin_k_heads * cfg_.lin_k_dim * 2 + cfg_.lin_v_heads * cfg_.lin_v_dim;
   if (!st.conv) st.conv = mx::zeros({1, cfg_.conv_k - 1, conv_dim}, x.dtype());
@@ -519,14 +583,24 @@ mx::array Model::deltanet(int l, const mx::array& x, LayerState& st) const {
                   "out_proj.scales", "out_proj.biases"})
     in.push_back(get(p + n));
   const Config& c = cfg_;
-  auto out = run_fn("deltanet", [&c](const std::vector<mx::array>& in) { return deltanet_fn(c, in); }, in);
-  st.conv = out[1];
-  st.rec = out[2];
+  auto out = run_fn(tape ? "deltanet_tape" : "deltanet", [&c, tape](const std::vector<mx::array>& in) {
+    return deltanet_fn(c, in, tape);
+  }, in);
+  if (tape) {
+    int S = x.shape(1), L = out[1].shape(1), C = out[1].shape(2);
+    st.conv_full = out[1];
+    st.rec_tape = out[2];
+    st.conv = mx::slice(out[1], {0, L - (cfg_.conv_k - 1), 0}, {1, L, C});
+    st.rec = mx::take(out[2], S - 1, 0);
+  } else {
+    st.conv = out[1];
+    st.rec = out[2];
+  }
   return out[0];
 }
 
-mx::array Model::attention(int l, const mx::array& x, LayerState& st) const {
-  std::string p = "model.layers." + std::to_string(l) + ".self_attn.";
+// p: the layer's "...self_attn." prefix.
+mx::array Model::attention(const std::string& p, const mx::array& x, LayerState& st) const {
   int S = x.shape(1), H = cfg_.heads, KV = cfg_.kv_heads, D = cfg_.head_dim;
   int offset = st.offset;
   auto qg = mx::reshape(qlinear(p + "q_proj")(x), {1, S, H, 2 * D});
@@ -647,8 +721,8 @@ static mx::array moe_fn(const Config& c, const std::vector<mx::array>& in) {
   return mx::add(routed, mx::multiply(sg, shared));
 }
 
-mx::array Model::moe(int l, const mx::array& x) const {
-  std::string p = "model.layers." + std::to_string(l) + ".mlp.";
+// p: the layer's "...mlp." prefix.
+mx::array Model::moe(const std::string& p, const mx::array& x) const {
   std::vector<mx::array> in{x, get(p + "gate.weight")};
   for (auto* n : {"switch_mlp.up_proj", "switch_mlp.gate_proj", "switch_mlp.down_proj",
                   "shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert.down_proj",
@@ -660,11 +734,13 @@ mx::array Model::moe(int l, const mx::array& x) const {
   }, in)[0];
 }
 
-mx::array Model::ple(int l, const mx::array& h, const mx::array& ids, LayerState& st) const {
+mx::array Model::ple(int l, const mx::array& h, const mx::array& ids, LayerState& st,
+                     bool tape) const {
   std::string p = "model.layers." + std::to_string(l) + ".ple.";
   int S = ids.size(), d = cfg_.hidden, hc = cfg_.hc, hcd = d * hc;
   if (!st.ple_prev) st.ple_prev = mx::full({cfg_.ngram - 1}, cfg_.eos, mx::int32);
   auto [rows, prev] = ngram_embed(*ngram_, cfg_, ids, *st.ple_prev);
+  if (tape) st.ple_ids = mx::concatenate({*st.ple_prev, mx::astype(ids, mx::int32)});
   st.ple_prev = prev;
   auto emb = mx::reshape(rows, {1, S, -1});
   auto key = group_norm(qlinear(p + "key_proj")(emb), get(p + "norm_key.weight"), d, cfg_.eps);
@@ -679,6 +755,7 @@ mx::array Model::ple(int l, const mx::array& h, const mx::array& ids, LayerState
   auto xin = group_norm(gated, get(p + "norm_conv.weight"), d, cfg_.eps);
   auto state = st.ple_conv ? *st.ple_conv : mx::zeros({1, n, hcd}, xin.dtype());
   auto full = mx::concatenate({state, xin}, 1);
+  if (tape) st.ple_full = full;
   int L = full.shape(1);
   st.ple_conv = mx::contiguous(mx::slice(full, {0, L - n, 0}, {1, L, hcd}));
   auto conv = silu(mx::conv1d(full, get(p + "conv1d.weight"), 1, 0, dil, hcd));
@@ -690,13 +767,21 @@ mx::array Model::forward(const std::vector<int>& ids, std::vector<LayerState>& s
 }
 
 mx::array Model::forward(const mx::array& ids, std::vector<LayerState>& st) const {
+  return run(ids, st, false, false).logits;
+}
+
+mx::array Model::embed(const mx::array& ids) const {
+  auto tok = mx::reshape(ids, {1, static_cast<int>(ids.size())});
+  return mx::dequantize(mx::take(get("model.embed_tokens.weight"), tok, 0),
+                        mx::take(get("model.embed_tokens.scales"), tok, 0),
+                        mx::take(get("model.embed_tokens.biases"), tok, 0), cfg_.group_size,
+                        cfg_.bits);
+}
+
+Model::Out Model::run(const mx::array& ids, std::vector<LayerState>& st, bool tape,
+                      bool last_only) const {
   int S = ids.size();
-  auto tok = mx::reshape(ids, {1, S});
-  auto h = mx::dequantize(mx::take(get("model.embed_tokens.weight"), tok, 0),
-                          mx::take(get("model.embed_tokens.scales"), tok, 0),
-                          mx::take(get("model.embed_tokens.biases"), tok, 0), cfg_.group_size,
-                          cfg_.bits);
-  h = mx::tile(h, {1, 1, cfg_.hc});
+  auto h = mx::tile(embed(ids), {1, 1, cfg_.hc});
   // Each block's output is added back into the streams by the next mix (inject_mix), so the
   // add and the mix run as one compiled function.
   std::optional<mx::array> pending_x, pending_inject;
@@ -713,36 +798,289 @@ mx::array Model::forward(const mx::array& ids, std::vector<LayerState>& st) cons
     std::string p = "model.layers." + std::to_string(l) + ".";
     if (l == cfg_.ple_layers[0]) {
       if (pending_x) h = inject_into(h, *pending_x, *pending_inject), pending_x.reset();
-      h = mx::add(h, ple(l, h, ids, st[l]));
+      h = mx::add(h, ple(l, h, ids, st[l], tape));
     }
     auto [x, inject] = next_mix(p + "attn_hyper_connection");
-    pending_x = cfg_.attention[l] ? attention(l, x, st[l]) : deltanet(l, x, st[l]);
+    pending_x = cfg_.attention[l] ? attention(p + "self_attn.", x, st[l]) : deltanet(l, x, st[l], tape);
     pending_inject = inject;
     auto [x2, inject2] = next_mix(p + "mlp_hyper_connection");
-    pending_x = moe(l, x2);
+    pending_x = moe(p + "mlp.", x2);
     pending_inject = inject2;
     // Prompts: one command buffer per layer. MLX cuts buffers by op count, and a few fused ops
     // over thousands of rows can outlast the GPU watchdog ("GPU Timeout Error").
     if (S > 8) mx::async_eval({h, *pending_x, *pending_inject});
   }
-  auto out = inject_mix("model.hyper_connection_mixer", h, *pending_x, *pending_inject, true)[1];
-  return qlinear("lm_head")(out);
+  auto m = inject_mix("model.hyper_connection_mixer", h, *pending_x, *pending_inject, true);
+  auto out = m[1];
+  if (last_only && S > 1) out = mx::slice(out, {0, S - 1, 0}, {1, S, out.shape(2)});
+  return {qlinear("lm_head")(out), m[0]};
+}
+
+void Model::truncate_attention(LayerState& st, int drop, int ratio) {
+  if (drop <= 0) return;
+  int n = st.offset - drop;
+  auto cut = [](std::optional<mx::array>& a, int axis, int len) {
+    if (!a) return;
+    if (len <= 0) return a.reset();
+    auto stop = a->shape();
+    if (stop[axis] <= len) return;
+    stop[axis] = len;
+    a = mx::slice(*a, mx::Shape(a->ndim(), 0), stop);
+  };
+  cut(st.k, 2, n);
+  cut(st.v, 2, n);
+  cut(st.idx_raw, 1, n);
+  cut(st.idx_keys, 1, n / ratio);
+  st.offset = n;
+}
+
+void Model::commit(std::vector<LayerState>& st, int kept, int rows) const {
+  if (kept == rows) return;
+  int drop = rows - kept;
+  for (int l = 0; l < cfg_.layers; ++l) {
+    auto& s = st[l];
+    if (cfg_.attention[l]) {
+      truncate_attention(s, drop, cfg_.idx_ratio);
+    } else {
+      int C = s.conv_full->shape(2);
+      s.conv = mx::slice(*s.conv_full, {0, kept, 0}, {1, kept + cfg_.conv_k - 1, C});
+      s.rec = mx::take(*s.rec_tape, kept - 1, 0);
+    }
+    if (s.ple_full) {
+      int n = (cfg_.ple_conv_k - 1) * cfg_.ngram, D = s.ple_full->shape(2);
+      s.ple_conv = mx::slice(*s.ple_full, {0, kept, 0}, {1, kept + n, D});
+      s.ple_prev = mx::slice(*s.ple_ids, {kept}, {kept + cfg_.ngram - 1});
+    }
+  }
+}
+
+// vLLM's Qwen4 MTP (qwen4_exp/nvidia/mtp.py): the embedding of the token at t+1, normed and
+// projected, is added to every stream of the main model's streams at t (normed as one
+// 8192-wide row, each stream projected by fc_hidden); then one QSA layer and MoE, and the final
+// mixer feeds the shared lm_head. Returns the logits and the MTP's own streams.
+Model::Out Model::mtp(const mx::array& hidden, const mx::array& ids, LayerState& st) const {
+  int S = ids.size(), d = cfg_.hidden, hc = cfg_.hc;
+  auto e = mx::fast::rms_norm(embed(ids), get("mtp.pre_fc_norm_embedding.weight"), cfg_.eps);
+  auto hn = mx::fast::rms_norm(hidden, get("mtp.pre_fc_norm_hidden.weight"), cfg_.eps);
+  auto x = qlinear("mtp.fc_embedding")(e);
+  auto h = mx::reshape(qlinear("mtp.fc_hidden")(mx::reshape(hn, {1, S, hc, d})), {1, S, hc * d});
+  // no injection weights here: the embedding goes into every stream with weight 1
+  auto m = inject_mix("mtp.layers.0.attn_hyper_connection", h, x, mx::ones({1, S, hc}, h.dtype()), false);
+  auto a = attention("mtp.layers.0.self_attn.", m[1], st);
+  auto m2 = inject_mix("mtp.layers.0.mlp_hyper_connection", m[0], a, m[2], false);
+  auto y = moe("mtp.layers.0.mlp.", m2[1]);
+  auto f = inject_mix("mtp.hyper_connection_mixer", m2[0], y, m2[2], true);
+  return {qlinear("lm_head")(f[1]), f[0]};
+}
+
+void Model::mtp_commit(LayerState& st, int kept, int rows) const {
+  truncate_attention(st, rows - kept, cfg_.idx_ratio);
 }
 
 // ---------------------------------------------------------------------------------------------
 
 Runner::Runner(const std::string& path) : model_(path) {
+  use_mtp_ = model_.has_mtp();
   // Warm up: compile the decode functions (and the Metal kernels) now, on a throwaway context,
   // so the first answer doesn't pay for it.
   st_ = model_.make_state();
-  mx::eval(model_.forward(std::vector<int>{model_.config().eos}, st_));
+  int eos = model_.config().eos;
+  mx::eval(model_.forward(std::vector<int>{eos}, st_));
+  if (use_mtp_) {  // a verify step and the MTP after it
+    std::vector<int> two{eos, eos};
+    auto ids = mx::array(two.data(), {2}, mx::int32);
+    auto v = model_.run(ids, st_, true, false);
+    auto m = model_.mtp(v.hidden, ids, mst_);
+    model_.commit(st_, 1, 2);
+    mx::eval({v.logits, m.logits, *st_[0].rec});
+  }
   reset();
 }
 
-void Runner::reset() { st_ = model_.make_state(); }
+void Runner::reset() {
+  st_ = model_.make_state();
+  mst_ = LayerState{};
+  pend_h_.reset();
+  pend_tok_.clear();
+}
 
 int Runner::run(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
                 RunStats& stats) {
+  // INKSPEED_CHECK=1 (greedy, fresh context): afterwards, read the whole text again in one pass
+  // and check that each emitted token was the target's choice (or a near-tie).
+  static bool check = std::getenv("INKSPEED_CHECK") != nullptr;
+  if (!check) return use_mtp_ ? run_mtp(feed, temp, emit, stats) : run_plain(feed, temp, emit, stats);
+  std::vector<int> all(feed);
+  size_t n_prompt = feed.size();
+  std::function<bool(int)> rec = [&](int id) { all.push_back(id); return emit(id); };
+  int pending = use_mtp_ ? run_mtp(feed, temp, rec, stats) : run_plain(feed, temp, rec, stats);
+  auto& m = model_;
+  if (temp <= 0) {
+    auto fresh = m.make_state();
+    std::vector<int> in(all.begin(), all.end() - 1);
+    auto l = mx::squeeze(m.forward(in, fresh), 0);  // row i predicts all[i+1]
+    auto best = mx::argmax(l, -1);
+    mx::eval(l, best);
+    int bad = 0, n = 0;
+    float worst = 0;
+    for (size_t i = n_prompt; i < all.size(); ++i, ++n) {
+      int row = i - 1, want = best.data<uint32_t>()[row];
+      if (want == all[i]) continue;
+      ++bad;
+      auto r = mx::astype(mx::take(l, row, 0), mx::float32);
+      float gap = (mx::take(r, want, 0) - mx::take(r, all[i], 0)).item<float>();
+      if (gap > worst) worst = gap;
+      if (gap > 0.6f)
+        fprintf(stderr, "[check] token %zu: emitted %d, one-pass top %d, logit gap %.3f\n",
+                i - n_prompt, all[i], want, gap);
+    }
+    fprintf(stderr, "[check] %d of %d emitted tokens differ from a one-pass read, largest gap %.3f\n",
+            bad, n, worst);
+  }
+  return pending;
+}
+
+// Speculative decoding with the MTP head, one guess a round. Each round verifies [y, guess]:
+// y is the last emitted token, the guess the MTP's prediction after it. The target's token at
+// row 0 is emitted; when it equals the guess, the guess was right, and row 1's token follows.
+// The next guess is queued on the GPU, with the acceptance still there, before the CPU reads
+// this round's result: the MTP reads both rows, (streams at y, token 0) and (streams at the
+// guess, token 1), and the right row's prediction is picked; a wrong guess's row is dropped
+// afterwards. Sampled (temp > 0), a guess g is kept with probability p(g), and a rejected row
+// resamples from p without g: the output follows the target's distribution exactly.
+int Runner::run_mtp(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+                    RunStats& stats) {
+  auto& m = model_;
+  // The MTP reads main-model rows once the token after each is known.
+  auto add_rows = [&](const mx::array& h, const std::vector<int>& toks) {
+    // a pending last row pairs with the first token; with none, that pairing was already read
+    if (pend_h_) pend_tok_.push_back(toks[0]);
+    pend_tok_.insert(pend_tok_.end(), toks.begin() + 1, toks.end());
+    pend_h_ = pend_h_ ? mx::concatenate({*pend_h_, h}, 1) : h;
+  };
+  // Run the MTP over the pending rows, the last paired with `next` (or all but the last row).
+  auto read_rows = [&](std::optional<mx::array> next) -> std::optional<mx::array> {
+    int r = pend_h_ ? pend_h_->shape(1) : 0;
+    int n = next ? r : r - 1;
+    if (n <= 0) return std::nullopt;
+    auto toks = mx::array(pend_tok_.data(), {n - (next ? 1 : 0)}, mx::int32);
+    if (next) toks = mx::concatenate({toks, mx::reshape(*next, {1})});
+    auto rows = mx::slice(*pend_h_, {0, 0, 0}, {1, n, pend_h_->shape(2)});
+    auto out = m.mtp(rows, toks, mst_);
+    if (n == r) {
+      pend_h_.reset();
+      pend_tok_.clear();
+    } else {
+      pend_h_ = mx::slice(*pend_h_, {0, n, 0}, pend_h_->shape());
+      pend_tok_.erase(pend_tok_.begin(), pend_tok_.begin() + n);
+    }
+    return mx::slice(out.logits, {0, n - 1, 0}, {1, n, out.logits.shape(2)});
+  };
+  auto keep_state = [&](std::vector<mx::array>& keep) {
+    for (auto* s : {&mst_}) for (auto* o : {&s->k, &s->v, &s->idx_raw, &s->idx_keys}) if (*o) keep.push_back(**o);
+    for (auto& s : st_)
+      for (auto* o : {&s.conv, &s.rec, &s.k, &s.v, &s.idx_raw, &s.idx_keys, &s.ple_conv, &s.ple_prev})
+        if (*o) keep.push_back(**o);
+    if (pend_h_) keep.push_back(*pend_h_);
+  };
+  auto flat = [](const mx::array& logits) { return mx::reshape(logits, {-1}); };
+  auto sample = [&](const mx::array& l) {  // l: [V]
+    auto t = temp <= 0 ? mx::argmax(l, -1)
+                       : mx::random::categorical(mx::multiply(mx::astype(l, mx::float32),
+                                                              mx::array(1.0f / temp)), -1);
+    return mx::reshape(mx::astype(t, mx::int32), {1});
+  };
+
+  auto t0 = clk::now();
+  static size_t piece_n = std::getenv("INKSPEED_PREFILL") ? std::atoi(std::getenv("INKSPEED_PREFILL")) : 2048;
+  std::optional<mx::array> y;
+  for (size_t a = 0; a < feed.size(); a += piece_n) {
+    std::vector<int> piece(feed.begin() + a, feed.begin() + std::min(feed.size(), a + piece_n));
+    auto out = m.run(mx::array(piece.data(), {int(piece.size())}, mx::int32), st_, false, true);
+    add_rows(out.hidden, piece);
+    read_rows(std::nullopt);
+    if (a + piece_n >= feed.size()) y = sample(flat(out.logits));
+    std::vector<mx::array> keep{out.logits};
+    keep_state(keep);
+    mx::eval(keep);
+  }
+  int yid = y->item<int>();
+  auto t1 = clk::now();
+  stats.prefill_s = std::chrono::duration<double>(t1 - t0).count();
+  if (emit(yid)) {
+    stats.decode_s = 0;
+    return 1;
+  }
+  auto guess = mx::astype(mx::argmax(flat(*read_rows(*y)), -1), mx::int32);
+  guess = mx::reshape(guess, {1});
+  static bool timing = std::getenv("INKSPEED_TIMING") != nullptr;
+  int tokens = 0, accepted = 0, pending = 1;
+  double t_build = 0, t_wait = 0;
+  while (true) {
+    auto a = clk::now();
+    auto v = m.run(mx::concatenate({*y, guess}), st_, /*tape=*/true, false);
+    auto L = mx::squeeze(v.logits, 0);  // [2,V]
+    auto row0 = mx::take(L, 0, 0), row1 = mx::take(L, 1, 0);
+    mx::array ok = mx::array(false), tok0 = mx::array(0), tok1 = sample(row1);
+    if (temp <= 0) {
+      tok0 = sample(row0);
+      ok = mx::equal(tok0, guess);
+    } else {
+      auto p = mx::softmax(mx::multiply(mx::astype(row0, mx::float32), mx::array(1.0f / temp)), -1);
+      auto pg = mx::take(p, guess, 0);
+      ok = mx::less(mx::random::uniform({1}), pg);
+      auto others = mx::multiply(p, mx::not_equal(mx::arange(p.shape(0), mx::int32), guess));
+      auto redo = mx::reshape(mx::astype(mx::random::categorical(mx::log(others), -1), mx::int32), {1});
+      tok0 = mx::where(ok, guess, redo);
+    }
+    auto toks = mx::concatenate({tok0, tok1});
+    auto next_y = mx::where(ok, tok1, tok0);
+    auto mo = m.mtp(v.hidden, toks, mst_);
+    auto g = mx::astype(mx::argmax(mx::squeeze(mo.logits, 0), -1), mx::int32);  // [2]
+    auto next_guess = mx::where(ok, mx::slice(g, {1}, {2}), mx::slice(g, {0}, {1}));
+    auto b = clk::now();
+    mx::async_eval({next_guess, next_y, ok, toks});
+    mx::eval({ok, toks});
+    auto c = clk::now();
+    bool acc = ok.item<bool>();
+    int k0 = toks.data<int>()[0], k1 = toks.data<int>()[1];
+    if (stats.rounds >= 3) t_build += std::chrono::duration<double>(b - a).count(),
+                           t_wait += std::chrono::duration<double>(c - b).count();
+    ++stats.rounds;
+    accepted += acc;
+    int kept = acc ? 2 : 1;
+    bool stop = emit(k0);
+    ++tokens;
+    if (acc && stop) {
+      pending = 0;  // stopped at the guess, which was fed: the MTP's row after it is dropped
+    } else if (acc) {
+      stop = emit(k1);
+      ++tokens;
+    }
+    m.commit(st_, kept, 2);
+    if (acc && pending == 0) {
+      m.mtp_commit(mst_, 1, 2);
+      pend_h_ = mx::slice(v.hidden, {0, 1, 0}, {1, 2, v.hidden.shape(2)});
+    } else {
+      m.mtp_commit(mst_, kept, 2);
+    }
+    if (stop) break;
+    y = next_y;
+    guess = next_guess;
+  }
+  if (timing && stats.rounds > 4) {
+    int n = stats.rounds - 3;
+    fprintf(stderr, "[qwen4 mtp] %d rounds, %d of %d guesses right (%.0f%%), %.2f tokens a round | "
+            "per round: build %.2f ms, wait %.2f ms\n", stats.rounds, accepted, stats.rounds,
+            100.0 * accepted / stats.rounds, double(tokens) / stats.rounds, 1e3 * t_build / n,
+            1e3 * t_wait / n);
+  }
+  stats.decode_s = std::chrono::duration<double>(clk::now() - t1).count();
+  return pending;
+}
+
+int Runner::run_plain(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+                      RunStats& stats) {
   auto sample = [&](const mx::array& logits) {
     auto last = mx::reshape(mx::slice(logits, {0, logits.shape(1) - 1, 0},
                                       {1, logits.shape(1), logits.shape(2)}), {-1});

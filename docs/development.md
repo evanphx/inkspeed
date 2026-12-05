@@ -79,6 +79,9 @@ Environment knobs:
 | `INKSPEED_GOLDEN_ROWS=1` | `golden`: KL and argmax match for every prompt row (Qwen4: by 512-row stretch) |
 | `INKSPEED_PREFILL=N` | Qwen4: prompt piece size (default 2048, as mlx-lm) |
 | `INKSPEED_NODES=1` | Qwen4: a decode step's ops by primitive (`profile` has it for Inkling) |
+| `INKSPEED_MTP=0` | Qwen4: no MTP speculation (the plain, bit-exact decode path) |
+| `INKSPEED_CHECK=1` | Qwen4, greedy: read the finished text again in one pass and count emitted tokens that weren't its top choice |
+| `INKSPEED_TIMING=1` | Qwen4: per-token (or, with MTP, per-round) time, and how many guesses were right |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
