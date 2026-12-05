@@ -150,8 +150,18 @@ Environment knobs:
 | `src/gputime.*` | per-stage GPU timing from command-buffer timestamps | |
 | `src/draft.*` | DSpark drafter: 3 blocks, Markov RNN head, folded vocab projection | `draft.py` |
 | `src/tokenizer.*` | byte-level BPE with tiktoken ranks; the pre-split regex runs through macOS ICU (`libicucore`) | `tokenizer.json`, `chat_template.jinja` |
+| `src/session.*` | a conversation: target + drafter loaded once, the context kept between generations | |
+| `src/chat.*` | the chat template in C++ (text, tool calls) and the output parser (thinking / text / tool calls) | `chat_template.jinja` |
+| `src/cli.cpp`, `src/server.cpp` | interactive chat and `-p`; the OpenAI-compatible HTTP server | |
+| `src/files.*`, `src/pack.h` | model files from a directory or a pack (one file, index at the end) | |
+| `src/expert_cache.*` | low-memory mode's per-layer expert slots | |
+| `src/dispatch.*` | light dispatch of our Metal kernels | |
+| `src/stub.cpp`, `tools/mkdist.py` | the distributable launcher and the script that packs it | |
+| `download_model.sh` | fetches the weights (pinned revision, SHA-256 checked) | |
 | `tools/golden.py` | dumps MTPLX reference logits and features (run with MTPLX's venv python) | |
 | `tools/opbench.py` | per-op microbenchmarks at Inkling's shapes | |
+| `tools/gputrace.py`, `tools/tensors.py` | summarize a Metal System Trace export; list a pack's tensors | |
+| `bench/` | `speed.sh` (the two benchmark prompts), `servers.py` (Ollama / MTPLX / inkspeed over HTTP), `routesim.py` (expert-cache simulator), `rawmetal.cpp` and `dispatch.cpp` (launch-cost microbenchmarks) | |
 
 ### Model, in brief
 

@@ -1,4 +1,5 @@
 // How much does one MLX node cost (CPU encode + GPU), independent of the work it does?
+// Build: c++ -std=c++20 -O2 bench/dispatch.cpp -I.venv/lib/python3.*/site-packages/mlx/include -L<mlx lib> -lmlx
 #include <chrono>
 #include <cstdio>
 #include <mlx/mlx.h>

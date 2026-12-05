@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Compare Inkling 2 Mini decode speed: Ollama vs MTPLX (OpenAI-compatible streaming)."""
+"""Compare Inkling 2 Mini decode speed across OpenAI-compatible servers (streaming): Ollama,
+MTPLX, and inkspeed server (run it with --port 8001).
+
+    python3 bench/servers.py [target ...]
+"""
 import json, sys, time, urllib.request, statistics
 
 TARGETS = {
     "ollama": ("http://127.0.0.1:11434/v1/chat/completions", "inkling-2-mini:latest"),
     "mtplx": ("http://127.0.0.1:8000/v1/chat/completions", "mtplx-inkling-2-mini-bare-speed"),
+    "inkspeed": ("http://127.0.0.1:8001/v1/chat/completions", "inkling-2-mini"),
 }
 
 PROMPTS = {
