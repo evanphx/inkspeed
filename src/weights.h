@@ -3,14 +3,32 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 #include <mlx/mlx.h>
 #include <nlohmann/json.hpp>
 
 namespace inkling {
+
 namespace mx = mlx::core;
 using json = nlohmann::json;
+
+// mx::gather_qmm for NVFP4 (group 16, 4 bits, transposed). MLX 0.32.4 added a `global_scale`
+// argument ahead of `sorted_indices`; this picks whichever signature the MLX at hand has.
+// (A is a template parameter only so the branch not taken is never compiled.)
+template <typename A = mx::array>
+A gather_qmm_nvfp4(const std::type_identity_t<A>& x, const std::type_identity_t<A>& w,
+                   const std::type_identity_t<A>& scales,
+                   std::type_identity_t<std::optional<A>> lhs,
+                   std::type_identity_t<std::optional<A>> rhs, bool sorted) {
+  if constexpr (requires { mx::gather_qmm(x, w, scales, std::nullopt, lhs, rhs, true, 16, 4,
+                                          "nvfp4", std::optional<A>{}, sorted); })
+    return mx::gather_qmm(x, w, scales, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4",
+                          std::optional<A>{}, sorted);
+  else
+    return mx::gather_qmm(x, w, scales, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4", sorted);
+}
 
 // A matrix stored either as plain floats or as MLX affine codes (+ per-group scales/biases).
 struct Weight {

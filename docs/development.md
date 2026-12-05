@@ -5,8 +5,19 @@ Commands and knobs for measuring and changing inkspeed.
 ## Building
 
 `make` configures and builds with CMake (`cmake -S . -B build && cmake --build build -j`), and
-links `./inkspeed` and `./inkspeed-server` to the build. MLX comes from the pinned version in
-`.venv` (see the README).
+links `./inkspeed` and `./inkspeed-server` to the build.
+
+MLX comes from Homebrew (`brew install mlx`). `make MLX=venv`, or `-DINKSPEED_MLX=venv`, builds
+against the MLX wheel in `.venv` instead. That wheel is pinned to MTPLX's version (0.32.2),
+which is what makes the reference path bit-exact with MTPLX:
+
+```sh
+uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2
+```
+
+The code builds against both versions. MLX 0.32.4 added an argument to `gather_qmm`, and
+`gather_qmm_nvfp4` (`src/weights.h`) picks whichever signature it finds. `make dist` packs
+whichever MLX the build linked, and rewrites Homebrew's absolute library paths to `@rpath`.
 
 The build uses Xcode's macOS SDK. Some Command Line Tools releases ship a macOS SDK newer than
 their own linker, which then fails with `tapi error: unknown architecture arm64e.x1`. Pass

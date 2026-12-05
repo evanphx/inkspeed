@@ -255,8 +255,7 @@ mx::array Controller::operator()(const mx::array& x_, const mx::array& message_,
 mx::array PackedExperts::operator()(const mx::array& rows, const mx::array& experts,
                                     const std::optional<mx::array>& row_ids, bool sorted) const {
   auto [inputs, row_scales] = kernels::expert_inputs(rows);
-  auto result = mx::gather_qmm(inputs, codes, scales, std::nullopt, row_ids, experts,
-                               /*transpose=*/true, 16, 4, "nvfp4", sorted);
+  auto result = gather_qmm_nvfp4(inputs, codes, scales, row_ids, experts, sorted);
   auto scale = row_ids ? mx::take(row_scales, *row_ids, 0) : row_scales;
   auto per_expert = mx::expand_dims(mx::take(outer, experts, 0), {-2, -1});
   result = mx::multiply(result, mx::multiply(scale, per_expert));

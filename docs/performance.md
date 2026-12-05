@@ -1,6 +1,8 @@
 # Performance
 
-M3 Ultra, 96 GB. How these numbers were reached is in [findings](findings.md).
+M3 Ultra, 96 GB, measured with MLX 0.32.2. Homebrew's 0.32.4 gives the same per-token speed.
+Speculation can still move a few percent, because different rounding produces different text.
+How these numbers were reached is in [findings](findings.md).
 
 ## Speed (512 new tokens, greedy)
 

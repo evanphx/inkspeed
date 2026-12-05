@@ -20,8 +20,7 @@ on its own: about 40 tok/s in an 8 GB footprint.
 You need an Apple Silicon Mac, Xcode, and about 16 GB of disk for the weights.
 
 ```sh
-uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2   # MLX, as MTPLX pins it
-brew install nlohmann-json cmake
+brew install mlx nlohmann-json cmake
 make                  # builds ./inkspeed and ./inkspeed-server
 ./download_model.sh   # 15.7 GB from Hugging Face (checksummed, resumable); links ./inkling2-mini
 ```
@@ -64,12 +63,20 @@ numerics, so compare runs of the same build. For a breakdown of where the time g
 [docs/performance.md](docs/performance.md).
 
 **Correctness.** `make check` runs three checks:
-- **`golden`** compares against MTPLX's own Python model on the same prompt.
-  - With `INKSPEED_FAST=0` (the reference path), prefill logits, decode logits and the drafter's
-    features match bit for bit (max |diff| 0).
-  - The default fused path matches argmax 100% with a mean KL of 6.7e-3.
-  - The reference data is not in the repo. Make it once with
-    `~/.local/share/uv/tools/mtplx/bin/python -I tools/golden.py`, which needs MTPLX installed.
+- **`golden`** compares against MTPLX's own Python model on the same prompt. The reference data
+  is not in the repo. Make it once with
+  `~/.local/share/uv/tools/mtplx/bin/python -I tools/golden.py`, which needs MTPLX installed.
+  How closely inkspeed matches depends on the MLX version:
+  - **MLX 0.32.2, MTPLX's version.** Build with `make MLX=venv` after
+    `uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2`.
+    - With `INKSPEED_FAST=0` (the reference path), prefill logits, decode logits and the
+      drafter's features match bit for bit (max |diff| 0).
+    - The default fused path matches argmax 100% with a mean KL of 6.7e-3.
+  - **MLX 0.32.4, Homebrew's.** Its `quantized_matmul` rounds bf16 inputs differently at 1 row
+    and at 17 or more rows, by one bf16 step, so nothing is bit-exact.
+    - Prompts match argmax 82.6% with a mean KL of 0.16.
+    - Decode matches argmax 97% with a mean KL of 1.1e-2.
+    - Any rounding change of this size moves the comparison by about this much. Speed is the same.
 - **`checkspec`** checks speculation's rollback: verify 4 rows, keep k, then continue. This must
   equal running only k rows, and its "rollback exactness" lines must read max |d| = 0. Its
   "kept 4/4 … argmax DIFFERENT" line is a known bf16 near-tie, not a failure.

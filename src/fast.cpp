@@ -2472,15 +2472,14 @@ mx::array Layer::fast(const mx::array& x, std::vector<mx::array>& closed, VisitS
     auto tk = tk2({sc, router_bias_}, {{W * 8}, {W * 8}, {W * 8}},
                   {mx::uint32, mx::uint32, mx::float32}, {256 * ((W + 7) / 8), 1, 1}, {256, 1, 1},
                   {}, std::nullopt, false, {});
-    auto gu = mx::gather_qmm(mx::reshape(xin, {W, 1, D}), gate_up_.codes, gate_up_.scales,
-                             std::nullopt, tk[1], tk[0], true, 16, 4, "nvfp4", false);
+    auto gu = gather_qmm_nvfp4(mx::reshape(xin, {W, 1, D}), gate_up_.codes, gate_up_.scales,
+                               tk[1], tk[0], false);
     auto& act = kernel_cache("act", [] { return make_act(); });
     auto ac = ablate("g_act") ? std::vector<mx::array>{mx::zeros({W * 8, 1, 1152}) + mx::sum(gu) * 0, mx::ones({W * 8})}
                               : act({gu, xrs, tk[0], gate_up_.outer}, {{W * 8, 1, 1152}, {W * 8}},
                   {mx::float32, mx::float32}, {128 * W * 8, 1, 1}, {128, 1, 1}, {}, std::nullopt,
                   false, {});
-    auto dn = mx::gather_qmm(ac[0], down_.codes, down_.scales, std::nullopt, std::nullopt, tk[0],
-                             true, 16, 4, "nvfp4", false);
+    auto dn = gather_qmm_nvfp4(ac[0], down_.codes, down_.scales, std::nullopt, tk[0], false);
     auto& comb = kernel_cache("combine", [] { return make_combine(); });
     if (ablate("g_combine"))
       cb = {mx::astype(residual + mx::sum(dn) * 0, mx::bfloat16), mx::zeros({1, 3 + W, D}, mx::float32)};
@@ -2640,11 +2639,10 @@ mx::array Layer::bench_experts(const mx::array& xin, const mx::array& sc, int W,
   auto tk = tk2({sc, router_bias_}, {{W * 8}, {W * 8}, {W * 8}},
                 {mx::uint32, mx::uint32, mx::float32}, {256 * ((W + 7) / 8), 1, 1}, {256, 1, 1},
                 {}, std::nullopt, false, {});
-  auto gu = mx::gather_qmm(mx::reshape(xin, {W, 1, D_}), gate_up_.codes, gate_up_.scales,
-                           std::nullopt, tk[1], tk[0], true, 16, 4, "nvfp4", false);
+  auto gu = gather_qmm_nvfp4(mx::reshape(xin, {W, 1, D_}), gate_up_.codes, gate_up_.scales,
+                             tk[1], tk[0], false);
   auto mid = mx::slice(gu, {0, 0, 0}, {W * 8, 1, 1152});
-  return mx::gather_qmm(mid, down_.codes, down_.scales, std::nullopt, std::nullopt, tk[0], true,
-                        16, 4, "nvfp4", false);
+  return gather_qmm_nvfp4(mid, down_.codes, down_.scales, std::nullopt, tk[0], false);
 }
 
 // Final depth read + norm before the head, as one READ launch.
