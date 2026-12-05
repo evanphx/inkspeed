@@ -1,26 +1,37 @@
 # inkspeed
 
-A fast local runner for **Inkling 2 Mini** on Apple Silicon. It's a C++ port of
-[MTPLX](https://mtplx.com)'s model, built on MLX's C++ API, with its own Metal kernels for
-decode and speculative decoding. It also runs **Qwen4-35B-A3B**: bit-exact with mlx-lm, and with
-speculation on its own MTP head about 100 tok/s against mlx-lm's 62; see
-[docs/qwen4.md](docs/qwen4.md). Inkling 2 Mini on an M3 Ultra:
+A fast local runner on Apple Silicon for two mixture-of-experts models, **Inkling 2 Mini** and
+**Qwen4-35B-A3B**. It's built on MLX's C++ API, and both models decode with speculation.
 
-| engine | code tok/s | prose tok/s |
-|---|---|---|
-| Ollama | 42 | 31 |
-| MTPLX (speculation depth 3) | 99–103 | 80–82 |
-| **inkspeed (speculation depth 3)** | **131** | **97** |
+- **Inkling 2 Mini** is a C++ port of [MTPLX](https://mtplx.com)'s model, with its own Metal
+  kernels for decode and speculative decoding. On an M3 Ultra:
 
-Like [ds4](https://github.com/antirez/ds4), inkspeed is one program for one model. It has an
+  | engine | code tok/s | prose tok/s |
+  |---|---|---|
+  | Ollama | 42 | 31 |
+  | MTPLX (speculation depth 3) | 99–103 | 80–82 |
+  | **inkspeed (speculation depth 3)** | **131** | **97** |
+
+- **Qwen4-35B-A3B** is a port of mlx-lm's Qwen4 model (bit-exact with it when built against
+  MLX 0.32.4) that speculates with the model's own MTP head. Greedy decode on an M3 Ultra:
+
+  | engine | tok/s |
+  |---|---|
+  | mlx-lm (Qwen4 branch) | 62 |
+  | inkspeed, no speculation | 75–79 |
+  | **inkspeed, MTP speculation** | **~100** |
+
+  See [docs/qwen4.md](docs/qwen4.md).
+
+Like [ds4](https://github.com/antirez/ds4), inkspeed is one program for its models. It has an
 interactive chat, a one-shot mode and an OpenAI-compatible server, and a script downloads the
 weights separately. It also runs both models on Macs with less memory than the weights need,
 by keeping only the experts in use in memory (see [Small machines](#small-machines)).
 
 ## Use it
 
-You need an Apple Silicon Mac with macOS 14 or later, Xcode, and about 16 GB of disk for the
-weights.
+You need an Apple Silicon Mac with macOS 14 or later, Xcode, and disk for the weights: about
+16 GB for Inkling 2 Mini, 33 GB for Qwen4.
 
 ```sh
 git clone --recursive https://github.com/evanphx/inkspeed.git && cd inkspeed
@@ -30,7 +41,8 @@ make                  # builds MLX (third_party/mlx, a few minutes the first tim
 ```
 
 For Qwen4-35B-A3B, run `./download_model.sh qwen4` (31.3 GB, plus 1.7 GB for the MTP head that
-speculation uses; linked as `./qwen4-35b-a3b`) and pass `-m ./qwen4-35b-a3b`. Its thinking effort is `off`, `low`, `high` or `xhigh`.
+speculation uses; linked as `./qwen4-35b-a3b`) and pass `-m ./qwen4-35b-a3b`. Its thinking
+effort is `off`, `low`, `high` or `xhigh`.
 
 MLX is built from source at the version MTPLX uses and linked into the binary. To use
 Homebrew's MLX instead, run `brew install mlx` and then `make MLX=brew`. That route needs no
@@ -46,10 +58,11 @@ Metal compiler and builds in seconds, but Homebrew's newer MLX rounds a little d
 Options:
 - `-m PATH`: the model, a directory or a pack file.
 - `--temp T`: sampling temperature. The default is 1 (the model's); 0 is greedy and the fastest.
-- `--effort E`: thinking effort, `none` to `max` or 0–0.99 (default 0.9). `--nothink` is effort 0.
+- `--effort E`: thinking effort. Inkling: `none` to `max` or 0–0.99 (default 0.9). Qwen4: `off`,
+  `low`, `high` (default) or `xhigh`. `--nothink` turns thinking off for either.
 - `--hide-thinking`: don't print the thinking.
 - `-n N`: the most tokens an answer can have.
-- `-d N`: speculation depth (default 3).
+- `-d N`: Inkling's speculation depth (default 3). Qwen4 guesses one token a round.
 - `--host`, `--port`: the server's address.
 
 Without `-m`, inkspeed looks for the model in this order:
@@ -136,4 +149,5 @@ and whitespace text (`inkspeed tokenize`).
   and how to add a kernel.
 
 The weights are Thinking Machines Lab's Inkling 2 Mini (Apache-2.0), as quantized for Apple
-Silicon by MTPLX (the Bare-Speed pack).
+Silicon by MTPLX (the Bare-Speed pack), and the Qwen team's Qwen4-35B-A3B (Apache-2.0), as
+converted to MLX 4-bit by mlx-community, with the MTP head from Qwen's own checkpoint.
