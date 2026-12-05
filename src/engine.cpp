@@ -18,6 +18,7 @@ std::unique_ptr<Engine> load_engine(const std::string& path, int depth, bool wit
   auto e = std::make_unique<Engine>();
   if (type == "inkling2_loop") {
     e->name = "inkling-2-mini";
+    e->title = "Inkling 2 Mini";
     e->tok = std::make_unique<Tokenizer>(path);
     e->chat = std::make_unique<InklingChat>(*e->tok);
     if (with_runner) e->runner = std::make_unique<InklingRunner>(path, depth);
@@ -26,6 +27,7 @@ std::unique_ptr<Engine> load_engine(const std::string& path, int depth, bool wit
   }
   if (type == "qwen4_moe") {
     e->name = "qwen4-35b-a3b";
+    e->title = "Qwen4-35B-A3B";
     e->tok = std::make_unique<Tokenizer>(path);
     e->chat = std::make_unique<qwen4::Chat>(*e->tok);
     if (with_runner) e->runner = std::make_unique<qwen4::Runner>(path);

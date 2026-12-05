@@ -72,6 +72,7 @@ add_library(inkling STATIC
   src/inkling_runner.cpp
   src/qwen4/chat.cpp
   src/qwen4/model.cpp
+  src/qwen4/dflash.cpp
   src/cli.cpp
   src/server.cpp
 )

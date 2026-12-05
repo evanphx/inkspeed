@@ -86,7 +86,8 @@ class Runner {
 };
 
 struct Engine {
-  std::string name;  // as the server reports it
+  std::string name;   // as the server reports it
+  std::string title;  // for people: "Inkling 2 Mini"
   std::unique_ptr<Tokenizer> tok;
   std::unique_ptr<ChatFormat> chat;
   std::unique_ptr<Runner> runner;

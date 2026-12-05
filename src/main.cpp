@@ -1,8 +1,10 @@
-// inkspeed: a C++ runner for Inkling 2 Mini on MLX.
+// inkspeed: a C++ runner for Inkling 2 Mini and Qwen4-35B-A3B on MLX.
 //
 //   inkspeed golden   <pack> golden/golden.safetensors   compare against MTPLX's Python model
 //   inkspeed tokenize <pack> "text"                     print token ids
 //   inkspeed generate <pack> "prompt" [-n N] [--temp T] [--raw]
+#include <unistd.h>
+
 #include <chrono>
 #include <ctime>
 #include <cstdio>
@@ -88,7 +90,15 @@ static void wire_memory(const std::string& pack) {
   done = true;
   try {
     auto config = nlohmann::json::parse(inkling::ModelFiles::at(pack).text("config.json"));
-    if (config.value("model_type", "") == "qwen4_moe") inkling::set_slot_policy(inkling::qwen4_slot_policy());
+    if (config.value("model_type", "") == "qwen4_moe") {
+      auto policy = inkling::qwen4_slot_policy();
+      // The DFlash draft (normal mode only) adds 0.8 GB.
+      const char* off = std::getenv("INKSPEED_DFLASH");
+      if (!(off && std::string(off) == "0") &&
+          (std::getenv("INKSPEED_DRAFT") || access((pack + "/dflash2/model.safetensors").c_str(), R_OK) == 0))
+        policy.normal_peak += 0.8e9;
+      inkling::set_slot_policy(policy);
+    }
   } catch (const std::exception&) {
     // (no readable config: the loader reports it)
   }
@@ -861,6 +871,8 @@ int main(int argc, char** argv) {
           }
       return 0;
     }
+    if (cmd == "qrows") return inkling::qwen4::rows_bench(pack);
+    if (cmd == "qcommit") return inkling::qwen4::commit_check(pack);
     if (cmd == "golden") {
       auto type = nlohmann::json::parse(inkling::ModelFiles::at(pack).text("config.json")).value("model_type", "");
       if (type == "qwen4_moe") {

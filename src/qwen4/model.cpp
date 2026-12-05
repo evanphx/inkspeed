@@ -1,5 +1,6 @@
 #include "qwen4/model.h"
 
+#include <dispatch/dispatch.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -277,6 +278,8 @@ class NGramTable {
     hist.insert(hist.end(), ids, ids + S);
     for (int i = 0; i < n - 1; ++i) prev_out[i] = static_cast<int32_t>(hist[hist.size() - (n - 1) + i]);
     size_t wb = heads_[0].row[0], sb = heads_[0].row[1];
+    std::vector<Read> reads;
+    reads.reserve(size_t(S) * heads * 3);
     std::vector<int64_t> tok(n);
     for (int t = 0; t < S; ++t) {
       // tokens[s] = x[t - s]; an older token past an EOS reads as EOS
@@ -293,12 +296,19 @@ class NGramTable {
           auto& hd = heads_[h];
           uint8_t* dst[3] = {w + i * wb, sc + i * sb, bi + i * sb};
           for (int k = 0; k < 3; ++k)
-            if (pread(hd.fd[k], dst[k], hd.row[k], hd.off[k] + row * hd.row[k]) !=
-                static_cast<ssize_t>(hd.row[k]))
-              throw std::runtime_error("qwen4: n-gram table read failed");
+            reads.push_back({hd.fd[k], dst[k], hd.row[k], off_t(hd.off[k] + row * hd.row[k]), false});
         }
       }
     }
+    // The rows are scattered over 11.5 GB, so most reads of new text miss the page cache and
+    // wait on the SSD (~0.1 ms each, 48 a token): issue them all at once.
+    dispatch_apply_f(reads.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     reads.data(), [](void* ctx, size_t i) {
+                       auto& r = static_cast<Read*>(ctx)[i];
+                       r.failed = pread(r.fd, r.dst, r.len, r.off) != static_cast<ssize_t>(r.len);
+                     });
+    for (auto& r : reads)
+      if (r.failed) throw std::runtime_error("qwen4: n-gram table read failed");
   }
   int heads() const { return heads_.size(); }
   int code_words() const { return heads_[0].row[0] / 4; }
@@ -306,6 +316,13 @@ class NGramTable {
   mx::Dtype scale_dtype() const { return scale_dtype_; }
 
  private:
+  struct Read {
+    int fd;
+    uint8_t* dst;
+    size_t len;
+    off_t off;
+    bool failed;
+  };
   struct Head {
     int fd[3];
     uint64_t off[3], row[3];
@@ -932,6 +949,25 @@ mx::array Model::embed(const mx::array& ids) const {
                         cfg_.bits);
 }
 
+void Model::set_taps(const std::vector<int>& layers) {
+  // A draft's layer i is the output of layer i: the 4 streams, read as layer i + 1 mixes them
+  // for its attention block (as nanoattention reads them; reading one layer earlier or later
+  // keeps fewer of the draft's proposals).
+  tap_at_.assign(cfg_.layers, -1);
+  for (size_t i = 0; i < layers.size(); ++i) {
+    int l = layers[i] + 1;
+    if (l < 1 || l >= cfg_.layers) throw std::runtime_error("qwen4: draft layer out of range");
+    tap_at_[l] = i;
+  }
+  ntaps_ = layers.size();
+}
+
+mx::array Model::lm_head(const mx::array& x) const { return qlinear("lm_head")(x); }
+
+std::vector<mx::array> Model::lm_head_weights() const {
+  return {get("lm_head.weight"), get("lm_head.scales"), get("lm_head.biases")};
+}
+
 Model::Out Model::run(const mx::array& ids, std::vector<LayerState>& st, bool tape,
                       bool last_only) const {
   int S = ids.size();
@@ -948,6 +984,7 @@ Model::Out Model::run(const mx::array& ids, std::vector<LayerState>& st, bool ta
     h = m[0];
     return std::make_pair(m[1], m[2]);
   };
+  std::vector<std::optional<mx::array>> taps(ntaps_);
   for (int l = 0; l < cfg_.layers; ++l) {
     std::string p = "model.layers." + std::to_string(l) + ".";
     if (l == cfg_.ple_layers[0]) {
@@ -955,6 +992,7 @@ Model::Out Model::run(const mx::array& ids, std::vector<LayerState>& st, bool ta
       h = mx::add(h, ple(l, h, ids, st[l], tape));
     }
     auto [x, inject] = next_mix(p + "attn_hyper_connection");
+    if (!tap_at_.empty() && tap_at_[l] >= 0) taps[tap_at_[l]] = x;
     pending_x = cfg_.attention[l] ? attention(p + "self_attn.", x, st[l]) : deltanet(l, x, st[l], tape);
     pending_inject = inject;
     auto [x2, inject2] = next_mix(p + "mlp_hyper_connection");
@@ -967,7 +1005,13 @@ Model::Out Model::run(const mx::array& ids, std::vector<LayerState>& st, bool ta
   auto m = inject_mix("model.hyper_connection_mixer", h, *pending_x, *pending_inject, true);
   auto out = m[1];
   if (last_only && S > 1) out = mx::slice(out, {0, S - 1, 0}, {1, S, out.shape(2)});
-  return {qlinear("lm_head")(out), m[0]};
+  Out r{qlinear("lm_head")(out), m[0], std::nullopt};
+  if (ntaps_) {
+    std::vector<mx::array> t;
+    for (auto& x : taps) t.push_back(*x);
+    r.taps = mx::concatenate(t, -1);
+  }
+  return r;
 }
 
 void Model::truncate_attention(LayerState& st, int drop, int ratio) {
@@ -1042,7 +1086,24 @@ size_t Runner::prefill_piece() const {
   return model_.expert_slots() ? 1024 : 2048;
 }
 
+// The DFlash 2 draft: $INKSPEED_DRAFT, or dflash2/ in the model directory
+// (download_model.sh qwen4 fetches it). INKSPEED_DFLASH=0 turns it off.
+static std::string draft_dir(const std::string& path, bool lowmem) {
+  const char* off = std::getenv("INKSPEED_DFLASH");
+  if (off && std::string(off) == "0") return "";
+  if (const char* e = std::getenv("INKSPEED_DRAFT")) return e;
+  // Low-memory mode: verifying 8 rows routes to ~4x the experts of the MTP's 2, each a read
+  // from disk when it isn't resident; the MTP head does better there (INKSPEED_DFLASH=1 forces it).
+  if (lowmem && !(off && std::string(off) == "1")) return "";
+  std::string d = path + "/dflash2";
+  return access((d + "/model.safetensors").c_str(), R_OK) == 0 ? d : "";
+}
+
 Runner::Runner(const std::string& path) : model_(path) {
+  if (auto d = draft_dir(path, model_.expert_slots() > 0); !d.empty()) {
+    draft_ = std::make_unique<Draft>(d);
+    model_.set_taps(draft_->target_layers());
+  }
   use_mtp_ = model_.has_mtp();
   // Warm up: compile the decode functions (and the Metal kernels) now, on a throwaway context,
   // so the first answer doesn't pay for it.
@@ -1057,6 +1118,17 @@ Runner::Runner(const std::string& path) : model_(path) {
     model_.commit(st_, 1, 2);
     mx::eval({v.logits, m.logits, *st_[0].rec});
   }
+  if (draft_) {  // a draft, a verify step of a whole block, and a rollback
+    st_ = model_.make_state();
+    std::vector<int> one{eos};
+    auto out = model_.run(mx::array(one.data(), {1}, mx::int32), st_, false, false);
+    draft_->add_context(*out.taps);
+    auto y = mx::array(one.data(), {1}, mx::int32);
+    auto p = draft_->propose(model_, y, 0);
+    auto v = model_.run(mx::concatenate({y, p.tokens}), st_, true, false);
+    model_.commit(st_, 1, draft_->block());
+    mx::eval({v.logits, *v.taps, *st_[0].rec});
+  }
   reset();
 }
 
@@ -1065,6 +1137,14 @@ void Runner::reset() {
   mst_ = LayerState{};
   pend_h_.reset();
   pend_tok_.clear();
+  if (draft_) draft_->reset();
+  pend_taps_.reset();
+}
+
+int Runner::decode(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+                   RunStats& stats) {
+  if (draft_) return run_dflash(feed, temp, emit, stats);
+  return use_mtp_ ? run_mtp(feed, temp, emit, stats) : run_plain(feed, temp, emit, stats);
 }
 
 int Runner::run(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
@@ -1073,17 +1153,20 @@ int Runner::run(const std::vector<int>& feed, float temp, const std::function<bo
     const Model& m;
     ~Flush() {
       route_log_flush();
-      if (std::getenv("INKSPEED_TIMING")) m.report();
+      if (std::getenv("INKSPEED_TIMING")) {
+        m.report();
+        fprintf(stderr, "[qwen4] peak memory %.2f GB\n", mx::get_peak_memory() / 1e9);
+      }
     }
   } flush{model_};
   // INKSPEED_CHECK=1 (greedy, fresh context): afterwards, read the whole text again in one pass
   // and check that each emitted token was the target's choice (or a near-tie).
   static bool check = std::getenv("INKSPEED_CHECK") != nullptr;
-  if (!check) return use_mtp_ ? run_mtp(feed, temp, emit, stats) : run_plain(feed, temp, emit, stats);
+  if (!check) return decode(feed, temp, emit, stats);
   std::vector<int> all(feed);
   size_t n_prompt = feed.size();
   std::function<bool(int)> rec = [&](int id) { all.push_back(id); return emit(id); };
-  int pending = use_mtp_ ? run_mtp(feed, temp, rec, stats) : run_plain(feed, temp, rec, stats);
+  int pending = decode(feed, temp, rec, stats);
   auto& m = model_;
   if (temp <= 0) {
     auto fresh = m.make_state();
@@ -1106,6 +1189,31 @@ int Runner::run(const std::vector<int>& feed, float temp, const std::function<bo
     }
     fprintf(stderr, "[check] %d of %d emitted tokens differ from a one-pass read, largest gap %.3f\n",
             bad, n, worst);
+    // INKSPEED_CHECK=2: also against reading it a token at a time (as plain decoding does); the
+    // one-pass read rounds differently, by up to a few logits here and there.
+    if (std::string(std::getenv("INKSPEED_CHECK")) == "2") {
+      auto st1 = m.make_state();
+      std::vector<int> pre(all.begin(), all.begin() + n_prompt);
+      auto lg = m.forward(pre, st1);
+      int bad1 = 0;
+      float worst1 = 0;
+      for (size_t i = n_prompt; i < all.size(); ++i) {
+        auto r = mx::astype(mx::reshape(mx::slice(lg, {0, lg.shape(1) - 1, 0}, {1, lg.shape(1), lg.shape(2)}), {-1}), mx::float32);
+        int want = mx::argmax(r).item<uint32_t>();
+        if (want != all[i]) {
+          ++bad1;
+          float gap = (mx::take(r, want, 0) - mx::take(r, all[i], 0)).item<float>();
+          worst1 = std::max(worst1, gap);
+          if (gap > 0.6f)
+            fprintf(stderr, "[check1] token %zu: emitted %d, replay top %d, logit gap %.3f\n",
+                    i - n_prompt, all[i], want, gap);
+        }
+        std::vector<int> one{all[i]};
+        lg = m.forward(one, st1);
+      }
+      fprintf(stderr, "[check1] %d of %d emitted tokens differ from a token-at-a-time replay, largest gap %.3f\n",
+              bad1, n, worst1);
+    }
   }
   return pending;
 }
@@ -1249,6 +1357,284 @@ int Runner::run_mtp(const std::vector<int>& feed, float temp, const std::functio
   return pending;
 }
 
+// Speculative decoding with the DFlash 2 draft, and the MTP head when there is one. Each round
+// verifies [y, proposals] in one taped pass (y: the last emitted token, not yet fed):
+// proposals are kept while they match the target's choice, then the target's own token at the
+// first miss (or after the last proposal) is emitted too, and the rows after the kept ones are
+// rolled back (commit). The proposals are either the draft's (up to block-1 from one draft
+// pass) or the MTP head's one guess, whichever is making more tokens per millisecond: the draft
+// wins on predictable text (code), the MTP head, cheaper per round, on prose. Both are kept
+// up to date every round, whichever proposed: the kept rows' tapped hidden states become the
+// draft's context, and the MTP head reads the kept rows (its guess for the next round comes
+// out of that read, so its hit rate is measured every round).
+//
+// Sampled (temp > 0): each proposal d is kept with probability min(1, p(d)/q(d)) (q: the
+// draft's selector probabilities; 1 for the MTP's greedy guess), and a rejected one is
+// resampled from max(p - q, 0), so the output follows the target's distribution exactly.
+int Runner::run_dflash(const std::vector<int>& feed, float temp,
+                       const std::function<bool(int)>& emit, RunStats& stats) {
+  auto& m = model_;
+  auto& d = *draft_;
+  const int B = d.block();
+  const bool mtp = use_mtp_;
+  auto keep_state = [&](std::vector<mx::array>& keep) {
+    for (auto& s : st_)
+      for (auto* o : {&s.conv, &s.rec, &s.k, &s.v, &s.idx_raw, &s.idx_keys, &s.ple_conv, &s.ple_prev})
+        if (*o) keep.push_back(**o);
+    for (auto* o : {&mst_.k, &mst_.v, &mst_.idx_raw, &mst_.idx_keys}) if (*o) keep.push_back(**o);
+    if (pend_h_) keep.push_back(*pend_h_);
+    if (pend_taps_) keep.push_back(*pend_taps_);
+    d.state(keep);
+  };
+  auto scaled = [&](const mx::array& l) {
+    return mx::multiply(mx::astype(l, mx::float32), mx::array(1.0f / temp));
+  };
+  // The MTP head reads main-model rows [1,n,...] paired with the token after each (`next`, n
+  // ids; one fewer when the last row's next token isn't known yet: it waits in pend_h_).
+  // Returns its guess after the last pair.
+  auto mtp_read = [&](mx::array rows, std::vector<int> next) -> std::optional<mx::array> {
+    if (pend_h_) {
+      rows = mx::concatenate({*pend_h_, rows}, 1);
+      pend_h_.reset();
+    }
+    int n = rows.shape(1);
+    if (int(next.size()) < n) {
+      pend_h_ = mx::slice(rows, {0, n - 1, 0}, {1, n, rows.shape(2)});
+      rows = mx::slice(rows, {0, 0, 0}, {1, n - 1, rows.shape(2)});
+      --n;
+    }
+    if (n == 0) return std::nullopt;
+    auto out = m.mtp(rows, mx::array(next.data(), {n}, mx::int32), mst_);
+    auto last = mx::reshape(mx::slice(out.logits, {0, n - 1, 0}, {1, n, out.logits.shape(2)}), {-1});
+    return mx::reshape(mx::astype(mx::argmax(last, -1), mx::int32), {1});
+  };
+
+  // While the MTP proposes, the kept rows' taps wait in pend_taps_ until the draft is next used.
+  auto add_taps = [&](const mx::array& t) {
+    pend_taps_ = pend_taps_ ? mx::concatenate({*pend_taps_, t}, 1) : t;
+  };
+  auto flush_taps = [&]() {
+    if (pend_taps_) d.add_context(*pend_taps_);
+    pend_taps_.reset();
+  };
+
+  auto t0 = clk::now();
+  size_t piece_n = prefill_piece();
+  std::optional<mx::array> y;
+  flush_taps();
+  for (size_t a = 0; a < feed.size(); a += piece_n) {
+    std::vector<int> piece(feed.begin() + a, feed.begin() + std::min(feed.size(), a + piece_n));
+    auto out = m.run(mx::array(piece.data(), {int(piece.size())}, mx::int32), st_, false, true);
+    // The draft attends only to the last window of positions: skip the rest of a long prompt.
+    int S = piece.size(), from = std::clamp(int(feed.size()) - d.window() - int(a), 0, S);
+    d.skip(from);
+    if (from < S) d.add_context(mx::slice(*out.taps, {0, from, 0}, {1, S, out.taps->shape(2)}));
+    if (mtp) {
+      // (a pending row from before pairs with this piece's first token)
+      std::vector<int> next(piece.begin() + (pend_h_ ? 0 : 1), piece.end());
+      mtp_read(out.hidden, next);
+    }
+    if (a + piece_n >= feed.size()) {
+      auto l = mx::reshape(out.logits, {-1});
+      y = mx::reshape(mx::astype(temp <= 0 ? mx::argmax(l, -1) : mx::random::categorical(scaled(l), -1),
+                                 mx::int32), {1});
+    }
+    std::vector<mx::array> keep{out.logits};
+    keep_state(keep);
+    mx::eval(keep);
+  }
+  int yid = y->item<int>();
+  auto t1 = clk::now();
+  stats.prefill_s = std::chrono::duration<double>(t1 - t0).count();
+  if (emit(yid)) {
+    stats.decode_s = 0;
+    return 1;
+  }
+  std::optional<mx::array> guess;  // the MTP head's guess after y
+  if (mtp && pend_h_) guess = mtp_read(mx::zeros({1, 0, pend_h_->shape(2)}, pend_h_->dtype()), {yid});
+
+  // Choosing a round's proposals: the draft's first n (the n that maximizes the expected tokens
+  // a round, 1 + sum over i <= n of the chance the first i are all kept, per millisecond), or
+  // the MTP's guess. The chances are running averages per position (of being kept when the
+  // ones before were); a round's cost is a running average of measured rounds, per kind and
+  // rows. While the MTP proposes, every 8th round is the draft's, to keep its chances current.
+  // INKSPEED_DFLASH_ROWS=N always verifies N rows of the draft's.
+  if (keep_rate_.empty()) keep_rate_.assign(B - 1, 0.7);
+  if (cost_.empty()) {
+    cost_.assign(B + 1, 0.0);
+    for (int r = 2; r <= B; ++r) cost_[r] = 20.6 + 1.9 * r;  // ms, on an M3 Ultra
+    cost_[0] = 19.0;                                          // an MTP round
+  }
+  static int fixed_rows = std::getenv("INKSPEED_DFLASH_ROWS") ? std::atoi(std::getenv("INKSPEED_DFLASH_ROWS")) : 0;
+  int mtp_streak = 0;
+  auto choose = [&]() {  // proposals to verify; 0: the MTP's guess
+    if (fixed_rows) return std::clamp(fixed_rows - 1, 1, B - 1);
+    double best = 0, run = 1, sum = 1;
+    int n_best = 1;
+    for (int n = 1; n < B; ++n) {
+      run *= keep_rate_[n - 1];
+      sum += run;
+      if (sum / cost_[n + 1] > best) best = sum / cost_[n + 1], n_best = n;
+    }
+    // (Measured: exploring every 16th round, or asking the draft to look 10-20% better before
+    // it takes over, was slower on code and no faster on prose.)
+    if (guess && mtp_streak < 7 && (1 + mtp_rate_) / cost_[0] > best) return 0;
+    return n_best;
+  };
+
+  static bool timing = std::getenv("INKSPEED_TIMING") != nullptr;
+  static bool dbg = std::getenv("INKSPEED_DFLASH_DEBUG") != nullptr;
+  int tokens = 0, pending = 1, mtp_rounds = 0;
+  std::vector<int> hist(B + 1, 0), rows_hist(B + 1, 0);
+  double t_build = 0, t_wait = 0;
+  while (true) {
+    auto a = clk::now();
+    int n = choose();
+    bool by_mtp = n == 0;
+    mtp_streak = by_mtp ? mtp_streak + 1 : 0;
+    Draft::Proposal p{mx::array(0), std::nullopt, std::nullopt};
+    if (by_mtp) {
+      n = 1;
+      ++mtp_rounds;
+      p.tokens = *guess;
+      if (temp > 0) p.cands = mx::reshape(*guess, {1, 1}), p.q = mx::ones({1, 1}, mx::float32);
+    } else {
+      ++rows_hist[n + 1];
+      flush_taps();
+      p = d.propose(m, *y, temp);
+      if (n < B - 1) {
+        p.tokens = mx::slice(p.tokens, {0}, {n});
+        if (p.cands) p.cands = mx::slice(*p.cands, {0, 0}, {n, p.cands->shape(1)});
+        if (p.q) p.q = mx::slice(*p.q, {0, 0}, {n, p.q->shape(1)});
+      }
+    }
+    const int R = n + 1;  // rows verified
+    auto v = m.run(mx::concatenate({*y, p.tokens}), st_, /*tape=*/true, false);
+    auto L = mx::squeeze(v.logits, 0);  // [R, V]
+    mx::array ok = mx::array(0), fix = mx::array(0);  // [n] bool, [R] int32
+    if (temp <= 0) {
+      fix = mx::astype(mx::argmax(L, -1), mx::int32);
+      ok = mx::equal(p.tokens, mx::slice(fix, {0}, {n}));
+    } else {
+      auto P = mx::softmax(scaled(L), -1);  // [R, V]
+      auto Pd = mx::slice(P, {0, 0}, {n, P.shape(1)});
+      auto pd = mx::squeeze(mx::take_along_axis(Pd, mx::reshape(p.tokens, {n, 1}), -1), -1);
+      auto hit = mx::equal(*p.cands, mx::reshape(p.tokens, {n, 1}));
+      auto qd = mx::sum(mx::multiply(*p.q, mx::astype(hit, mx::float32)), -1);
+      ok = mx::less(mx::multiply(mx::random::uniform({n}), qd), pd);
+      // Each row's token if its proposal is rejected: from max(p - q, 0) (p where that's empty),
+      // and the last row's from p.
+      auto Q = mx::put_along_axis(mx::zeros_like(Pd), *p.cands, *p.q, -1);
+      auto res = mx::maximum(mx::subtract(Pd, Q), mx::array(0.0f));
+      auto tot = mx::sum(res, -1, true);
+      res = mx::where(mx::greater(tot, mx::array(0.0f)), res, Pd);
+      auto redo = mx::random::categorical(mx::log(res), -1);
+      auto last = mx::random::categorical(mx::log(mx::slice(P, {n, 0}, {R, P.shape(1)})), -1);
+      fix = mx::astype(mx::concatenate({redo, last}), mx::int32);
+    }
+    // An MTP round reads both rows with the MTP head now, before the CPU waits: (y, the token
+    // after it) and (the guess, the token after that). The next guess comes from the row that
+    // turns out right; the other row is dropped afterwards (as run_mtp does).
+    std::optional<mx::array> next_guess;
+    if (by_mtp) {
+      auto tok0 = mx::where(mx::slice(ok, {0}, {1}), p.tokens, mx::slice(fix, {0}, {1}));
+      auto toks = mx::concatenate({tok0, mx::slice(fix, {1}, {2})});
+      auto mo = m.mtp(v.hidden, toks, mst_);
+      auto g = mx::astype(mx::argmax(mx::squeeze(mo.logits, 0), -1), mx::int32);  // [2]
+      next_guess = mx::where(mx::slice(ok, {0}, {1}), mx::slice(g, {1}, {2}), mx::slice(g, {0}, {1}));
+      mx::async_eval(*next_guess);
+    }
+    auto b = clk::now();
+    std::vector<mx::array> outs{p.tokens, ok, fix};
+    if (guess) outs.push_back(*guess);
+    mx::eval(outs);
+    auto c = clk::now();
+    const int* dt = p.tokens.data<int>();
+    const bool* okp = ok.data<bool>();
+    const int* fx = fix.data<int>();
+    int acc = 0;
+    while (acc < n && okp[acc]) ++acc;
+    // The first token after y: the MTP's guess was right if it's that one.
+    int first = acc > 0 ? dt[0] : fx[0];
+    if (guess) mtp_rate_ = 0.9 * mtp_rate_ + 0.1 * (guess->item<int>() == first ? 1.0 : 0.0);
+    if (!by_mtp)
+      for (int j = 0; j < n && j <= acc; ++j)  // positions reached: kept or not
+        keep_rate_[j] = 0.9 * keep_rate_[j] + 0.1 * (j < acc ? 1.0 : 0.0);
+    if (stats.rounds >= 3) t_build += std::chrono::duration<double>(b - a).count(),
+                           t_wait += std::chrono::duration<double>(c - b).count();
+    ++stats.rounds;
+    ++hist[acc];
+    if (dbg) {
+      fprintf(stderr, "[dflash round %d] %s, first token %d, ctx %d, kept %d:", stats.rounds - 1,
+              by_mtp ? "mtp" : "draft", tokens + 1, d.context(), acc);
+      for (int j = 0; j < n; ++j) fprintf(stderr, " %d%s", dt[j], j < acc ? "" : (j == acc ? "x" : "-"));
+      fprintf(stderr, " | target:");
+      for (int j = 0; j < R; ++j) fprintf(stderr, " %d", fx[j]);
+      fprintf(stderr, "\n");
+    }
+    // Emit the kept proposals and the target's token after them.
+    std::vector<int> fed{yid};  // the rows' tokens
+    for (int j = 0; j < n; ++j) fed.push_back(dt[j]);
+    int kept = acc + 1, next = fx[acc];
+    bool stop = false;
+    for (int j = 0; j < acc && !stop; ++j) {
+      stop = emit(dt[j]);
+      ++tokens;
+      if (stop) kept = j + 2, pending = 0;  // stopped at a fed proposal
+    }
+    if (!stop) {
+      stop = emit(next);
+      ++tokens;
+    }
+    m.commit(st_, kept, R);
+    auto taps = mx::slice(*v.taps, {0, 0, 0}, {1, kept, v.taps->shape(2)});
+    if (by_mtp) {
+      add_taps(taps);
+      if (acc && pending == 0) {  // stopped at the guess: its row waits for the next token
+        m.mtp_commit(mst_, 1, 2);
+        pend_h_ = mx::slice(v.hidden, {0, 1, 0}, {1, 2, v.hidden.shape(2)});
+      } else {
+        m.mtp_commit(mst_, kept, 2);
+      }
+      guess = next_guess;
+    } else if (mtp) {  // the kept rows, each with the token after it (the last's is `next` unless stopped)
+      d.add_context(taps);
+      std::vector<int> after(fed.begin() + 1, fed.begin() + kept);
+      if (pending) after.push_back(next);
+      guess = mtp_read(mx::slice(v.hidden, {0, 0, 0}, {1, kept, v.hidden.shape(2)}), after);
+    } else {
+      d.add_context(taps);
+    }
+    if (stop) {
+      std::vector<mx::array> keep;
+      keep_state(keep);
+      mx::eval(keep);
+      break;
+    }
+    y = mx::array(&next, {1}, mx::int32);
+    yid = next;
+    double ms = 1e3 * std::chrono::duration<double>(clk::now() - a).count();
+    if (stats.rounds > 3) {
+      double& c = cost_[by_mtp ? 0 : R];
+      c = 0.8 * c + 0.2 * ms;
+    }
+  }
+  if (timing && stats.rounds > 4) {
+    int n = stats.rounds - 3;
+    fprintf(stderr, "[qwen4 dflash] %d rounds (%d by the MTP head), %.2f tokens a round | proposals kept:",
+            stats.rounds, mtp_rounds, double(tokens) / stats.rounds);
+    for (int i = 0; i < B; ++i) fprintf(stderr, " %d", hist[i]);
+    fprintf(stderr, " | draft rows verified:");
+    for (int i = 2; i <= B; ++i) fprintf(stderr, " %d", rows_hist[i]);
+    fprintf(stderr, " | per round: build %.2f ms, wait %.2f ms | MTP right %.0f%% | round ms: MTP %.1f,",
+            1e3 * t_build / n, 1e3 * t_wait / n, 100 * mtp_rate_, cost_[0]);
+    for (int r = 2; r <= B; ++r) fprintf(stderr, " %d rows %.1f", r, cost_[r]);
+    fprintf(stderr, "\n");
+  }
+  stats.decode_s = std::chrono::duration<double>(clk::now() - t1).count();
+  return pending;
+}
+
 int Runner::run_plain(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
                       RunStats& stats) {
   auto sample = [&](const mx::array& logits) {
@@ -1340,6 +1726,66 @@ int Runner::run_plain(const std::vector<int>& feed, float temp, const std::funct
 }
 
 // ---------------------------------------------------------------------------------------------
+
+// `inkspeed qrows`: the time of one taped verify pass of S rows (new text each time), after a
+// short context.
+int rows_bench(const std::string& path) {
+  Model m(path);
+  auto st = m.make_state();
+  std::vector<int> ctx(200);
+  for (int i = 0; i < 200; ++i) ctx[i] = 1000 + 7 * i;
+  mx::eval(m.forward(ctx, st));
+  for (int S : {1, 2, 4, 8, 16}) {
+    std::vector<int> ids(S);
+    for (int i = 0; i < S; ++i) ids[i] = 3000 + 11 * i;
+    double total = 0;
+    for (int it = 0; it < 25; ++it) {
+      for (int i = 0; i < S; ++i) ids[i] = 3000 + 11 * i + 977 * it + 131 * S;  // new n-grams
+      auto a = clk::now();
+      auto v = m.run(mx::array(ids.data(), {S}, mx::int32), st, true, false);
+      m.commit(st, 1, S);
+      std::vector<mx::array> keep{v.logits};
+      for (auto& s : st) for (auto* o : {&s.conv, &s.rec, &s.k, &s.v}) if (*o) keep.push_back(**o);
+      mx::eval(keep);
+      if (it >= 5) total += std::chrono::duration<double>(clk::now() - a).count();
+    }
+    fprintf(stderr, "[qrows] %2d rows: %.2f ms\n", S, 1e3 * total / 20);
+  }
+  return 0;
+}
+
+// `inkspeed qcommit`: rollback exactness. Verify S rows and keep the first k (commit), then one
+// more token; and the same with different rows after the first k. The dropped rows mustn't
+// matter: the logits must be identical (max |d| 0).
+int commit_check(const std::string& path) {
+  Model m(path);
+  auto base = m.make_state();
+  std::vector<int> ctx(300);
+  for (int i = 0; i < 300; ++i) ctx[i] = 1000 + 7 * i;
+  mx::eval(m.forward(ctx, base));
+  std::vector<int> rows{3000, 3011, 3022, 3033, 3044, 3055, 3066, 3077, 3088, 3099, 3110, 3121, 3132, 3143, 3154, 3165};
+  for (int S : {2, 8}) {
+    for (int k = 1; k <= S; ++k) {
+      auto a = base, b = base;
+      m.run(mx::array(rows.data(), {S}, mx::int32), a, true, false);
+      m.commit(a, k, S);
+      std::vector<int> next{rows[k]};
+      auto la = m.forward(next, a);
+      // the same kept rows, then different rows to drop
+      std::vector<int> kr(rows.begin(), rows.begin() + S);
+      for (int i = k; i < S; ++i) kr[i] = 5000 + 37 * i;
+      auto lb0 = m.run(mx::array(kr.data(), {S}, mx::int32), b, true, false).logits;
+      m.commit(b, k, S);
+      auto lb = m.forward(next, b);
+      auto d = mx::max(mx::abs(mx::subtract(mx::astype(la, mx::float32), mx::astype(lb, mx::float32))));
+      bool same = mx::argmax(mx::reshape(la, {-1})).item<uint32_t>() == mx::argmax(mx::reshape(lb, {-1})).item<uint32_t>();
+      mx::eval(lb0);
+      fprintf(stderr, "[qcommit] verify %d keep %d: next-token logits max |d| %.4f, argmax %s\n", S, k,
+              d.item<float>(), same ? "same" : "DIFFERENT");
+    }
+  }
+  return 0;
+}
 
 int golden(const std::string& path, const std::string& file) {
   auto [g, meta] = mx::load_safetensors(file);

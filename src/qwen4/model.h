@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "qwen4/dflash.h"
 #include "mlx/mlx.h"
 
 namespace inkling {
@@ -69,6 +70,7 @@ class Model {
   struct Out {
     mx::array logits;  // [1,T,V], or [1,1,V] with last_only
     mx::array hidden;  // [1,T,hc*hidden]: the streams before the final mix (the MTP's input)
+    std::optional<mx::array> taps;  // [1,T,taps*hidden]: see set_taps
   };
   // tape: record what commit() needs to keep fewer than all T rows (a verify step).
   Out run(const mx::array& ids, std::vector<LayerState>& st, bool tape, bool last_only) const;
@@ -81,6 +83,13 @@ class Model {
   Out mtp(const mx::array& hidden, const mx::array& ids, LayerState& st) const;
   // Keep the first `kept` of the MTP's last `rows` rows.
   void mtp_commit(LayerState& st, int kept, int rows) const;
+
+  // Have run() return the hidden state "after" these layers (a DFlash draft's target layers):
+  // the mixed input of the next layer's attention block, concatenated in this order.
+  void set_taps(const std::vector<int>& layers);
+  mx::array embed(const mx::array& ids) const;      // [1,T,hidden]
+  mx::array lm_head(const mx::array& x) const;      // the output head
+  std::vector<mx::array> lm_head_weights() const;   // its (weight, scales, biases)
 
   const Config& config() const { return cfg_; }
   // Low-memory mode: experts kept per layer (0: all resident).
@@ -104,7 +113,6 @@ class Model {
   std::vector<mx::array> inject_mix(const std::string& p, const mx::array& h, const mx::array& x,
                                     const mx::array& inject, bool final) const;
   void load_mtp(const std::string& path);
-  mx::array embed(const mx::array& ids) const;
   mx::array deltanet(int l, const mx::array& x, LayerState& st, bool tape) const;
   mx::array attention(const std::string& p, const mx::array& x, LayerState& st) const;
   mx::array moe(const std::string& p, const mx::array& x) const;
@@ -117,6 +125,8 @@ class Model {
   std::unordered_map<std::string, mx::array> w_;
   std::unique_ptr<NGramTable> ngram_;
   bool has_mtp_ = false;
+  std::vector<int> tap_at_;  // per layer: its index among the taps, or -1
+  int ntaps_ = 0;
   std::unique_ptr<ExpertCache> experts_;  // low-memory mode
   mutable std::unordered_map<std::string, Fn> compiled_;
 };
@@ -135,10 +145,21 @@ class Runner : public inkling::Runner {
                 RunStats& stats);
   int run_mtp(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
               RunStats& stats);
+  int run_dflash(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+                 RunStats& stats);
+  int decode(const std::vector<int>& feed, float temp, const std::function<bool(int)>& emit,
+             RunStats& stats);
 
   Model model_;
   std::vector<LayerState> st_;
   bool use_mtp_ = false;
+  std::unique_ptr<Draft> draft_;  // DFlash 2 (preferred over the MTP head when present)
+  // Per proposal position, how often it's kept when the ones before it were (a running
+  // average), to choose how many proposals to verify.
+  std::vector<double> keep_rate_;
+  std::optional<mx::array> pend_taps_;  // kept rows' taps the draft hasn't read yet
+  double mtp_rate_ = 0.5;     // how often the MTP head's guess is right (a running average)
+  std::vector<double> cost_;  // ms a round: [rows] for the draft's, [0] for the MTP's
   // The MTP's context state, and the main model's stream rows it hasn't read yet. Row i pairs
   // with the token after it: pend_tok_[i], or for the last row the next token to be fed.
   LayerState mst_;
@@ -148,5 +169,7 @@ class Runner : public inkling::Runner {
 
 // `inkspeed golden` for Qwen4: compare against tools/qwen4_golden.py's mlx-lm run.
 int golden(const std::string& path, const std::string& golden_file);
+int rows_bench(const std::string& path);
+int commit_check(const std::string& path);
 
 }  // namespace inkling::qwen4

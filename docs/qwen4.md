@@ -7,7 +7,7 @@ picks the model from its `config.json`.
 
 Phases 1–4 are done: the model interface, the tokenizer and chat encoding, the reference port,
 and integration. Speed (phase 5) is in progress: decode is pipelined and fused, and speculates
-with the model's own MTP head.
+with the model's own MTP head and RadixArk's DFlash 2 draft model, whichever is doing better.
 
 - **Tokenizer:** 11 of 11 test strings tokenize exactly as Hugging Face's tokenizer does.
 - **Chat encoding:** 6 of 6 conversations render token for token as the reference encoder
@@ -46,7 +46,8 @@ the absolute numbers. A 4,075-token prompt read at 1,650 tok/s when idle.
 
 Under 32 GiB, or with too little memory free, the routed experts stay on disk and each layer
 keeps 32-160 of its 256 in memory: 8.3 GB at 76 slots (a 16 GB machine), 32 tok/s with MTP. See
-[low-memory mode](low-memory.md).
+[low-memory mode](low-memory.md). The DFlash draft isn't used there: an 8-row verify routes to
+about 4 times the experts of the MTP's 2 rows, each a disk read when it isn't resident.
 
 ### MTP speculation
 
@@ -82,6 +83,63 @@ the router. `INKSPEED_MTP=0` turns it off.
   - The verify reads two rows through MLX's matrix kernels, which round differently from the
     one-row kernels. So greedy text with MTP can part from greedy text without it at a near-tie.
     `golden` and `INKSPEED_MTP=0` keep the bit-exact path.
+
+### DFlash 2 speculation
+
+[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is a
+5-layer draft model (0.4B parameters, 0.8 GB bf16) that proposes 7 tokens in one forward pass.
+`download_model.sh qwen4` puts it in `dflash2/` in the model directory, and inkspeed uses it
+when it's there (`INKSPEED_DFLASH=0` turns it off; `INKSPEED_DRAFT=dir` points elsewhere). Its
+model card states no license. The port (`src/qwen4/dflash.cpp`) follows z-lab's MLX
+`DFlash2DraftModel` (MIT).
+
+- **The draft.** It reads the target's hidden state after layers 19, 23, 27, 31 and 35: the 4
+  streams as the next layer mixes them for its attention block (as nanoattention reads them; one
+  layer earlier or later keeps fewer proposals). The five are concatenated, projected to 2,048
+  and normed: that is the context its sliding-window attention (2,047 positions) reads. Its input
+  is [last token, mask x 7]; each layer adds grouped dynamic causal convolutions around the
+  attention and the MLP. The 7 mask positions go through the target's `lm_head`, and a selector
+  walks each position's top 16 candidates, scoring each by its predecessor with two 256-rank
+  codebooks.
+- **Verify and rollback** are the MTP's, at up to 8 rows: `Model::commit` keeps any prefix.
+  `inkspeed qcommit` checks it: keeping k of S rows gives the same next-token logits as keeping
+  the same k rows with different rows after them (max |d| 0, every k).
+- **Few ops.** The draft's context is a fixed-size ring (its keys carry their positions, so order
+  doesn't matter), so a proposal is one compiled function: about 5 ms, mostly launch latency of
+  ~300 small kernels. 8-bit or 4-bit weights made no difference.
+- **How many proposals to verify.** A verify costs ~1.9 ms more per row (15 ms for 1 row,
+  28.5 ms for 8, new text). The runner keeps a running average of how often each position is
+  kept when the ones before were, and verifies the n that gives the most expected tokens per
+  millisecond: all 7 on code, 1–2 on prose.
+- **Draft or MTP, per round.** On prose the draft is right about as often as the MTP at the first
+  position (55%) but costs 5 ms more a round, so it loses. The runner keeps both current every
+  round (the draft's context, the MTP's reads, about 1 ms each) and proposes with whichever is
+  making more tokens per millisecond, by measured round times. The MTP's guess comes out of
+  every round, so its hit rate is always known; while it proposes, every 8th round is the
+  draft's. MTP rounds are pipelined as in plain MTP speculation.
+- **Checked.** `INKSPEED_CHECK=1` counts as many disagreements with a one-pass read as plain
+  decoding does, on code and on prose (where plain decoding itself disagrees on ~10% of tokens:
+  this model's bf16 rounding moves logits by ~2 on average between a one-pass read and any
+  chunked read, so near-ties flip). `INKSPEED_CHECK=2` adds a token-at-a-time replay.
+- **The n-gram reads**, which every new token needs (48 `pread`s of rows scattered over the 11.5
+  GB table, mostly missing the page cache on new text), now run in parallel. They had made an
+  8-row verify cost 66 ms instead of 31; plain decoding hid them by pipelining.
+
+| decode, M3 Ultra, 600 tokens | draft + MTP | MTP only | plain |
+|---|---|---|---|
+| "Write an LRU cache in Python", thinking on | 119–123 tok/s | 96–102 | |
+| same, thinking off | 105–119 | 97–100 | 73 |
+| same, thinking off, temp 1 | 106–121 | 98 | 73 |
+| a Rust question, thinking on | 85–95 | 90–97 | |
+| a short story, thinking off | 77 | 79–81 | 73 |
+| a short story, thinking off, temp 1 | 70–76 | 74–78 | 75 |
+| 6K-token prompt, summarize | 76–78 | 80–85 | 63 |
+
+On code the draft keeps 4.4 of 7 proposals a round. On prose and long contexts the hybrid
+gives back 3–8% to MTP alone. The range is run-to-run noise on a machine doing other work.
+nanoattention reports 287 tok/s on a coding turn with the same draft: its verify of 8 rows takes
+about 14 ms against 30 here, and its draft much less. Getting there means custom kernels for the
+target's per-layer glue (see "Where a step goes now" below) and for the draft.
 
 Known issue: on a busy GPU, a 2,048-row prompt piece can outlast macOS's GPU watchdog ("GPU
 Timeout Error"). This happens with or without MTP. `INKSPEED_PREFILL=512` avoids it, at about
@@ -140,10 +198,13 @@ Where a step goes now (`INKSPEED_TIMING`, `INKSPEED_GPUTIME=peek`, `INKSPEED_NOD
 
 1. **Fewer ops per step:** custom kernels for the stream mixes, router, norms and attention
    glue, along the lines of Inkling's `src/fast.cpp`. A round is about 1.3 ms of graph building
-   and 17–18 ms of waiting, much of it encoding about 9,000 ops for the verify and the MTP.
-2. **Two guesses a round:** run the MTP head again on its own streams, as vLLM does. Worth it if
+   and 17–18 ms of waiting, much of it encoding about 9,000 ops for the verify and the MTP. The
+   DFlash draft gains the most: an 8-row verify is 30 ms here and about 14 ms in nanoattention.
+2. **A cheaper DFlash draft:** 5 ms a round, mostly kernel launches; a fused kernel per layer
+   would let it win on prose too.
+3. **Two guesses a round:** run the MTP head again on its own streams, as vLLM does. Worth it if
    the second guess is right often enough to pay for a third verify row and another MTP step.
-3. **Smaller prompt pieces under load**, or a split per stage, for the watchdog issue above.
+4. **Smaller prompt pieces under load**, or a split per stage, for the watchdog issue above.
 
 ## Expectations
 

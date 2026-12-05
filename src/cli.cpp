@@ -109,7 +109,7 @@ int run_chat(Engine& e, ChatOptions o) {
     t.run(o.prompt, /*oneshot=*/true);
     return 0;
   }
-  fprintf(stderr, "Inkling 2 Mini. /help for commands, Ctrl+D to exit.\n");
+  fprintf(stderr, "%s. /help for commands, Ctrl+D to exit.\n", e.title.c_str());
   std::string hist = std::string(getenv("HOME") ? getenv("HOME") : ".") + "/.inkspeed_history";
   read_history(hist.c_str());
   while (true) {

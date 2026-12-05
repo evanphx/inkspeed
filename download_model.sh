@@ -3,7 +3,8 @@
 #
 #   ./download_model.sh [inkling]   # Inkling 2 Mini (MTPLX Bare-Speed pack), 15.7 GB -> ./inkling2-mini
 #   ./download_model.sh qwen4       # Qwen4-35B-A3B (mlx-community 4-bit, text), 31.3 GB, plus its
-#                                   # MTP head from Qwen's repo, 1.7 GB -> ./qwen4-35b-a3b
+#                                   # MTP head from Qwen's repo, 1.7 GB, and RadixArk's DFlash 2
+#                                   # draft, 0.8 GB -> ./qwen4-35b-a3b
 #   INKSPEED_MODEL_DIR=/Volumes/ssd/models ./download_model.sh ...
 #
 # Run it again to resume an interrupted download. Every file is checked against the SHA-256 below,
@@ -11,7 +12,8 @@
 #
 # Inkling 2 Mini is Thinking Machines Lab's, Apache-2.0, quantized for Apple Silicon by the MTPLX
 # project (huggingface.co/Youssofal). Qwen4-35B-A3B is Alibaba's Qwen team's, Apache-2.0, converted
-# to MLX 4-bit by mlx-community. Each model's README.md comes along.
+# to MLX 4-bit by mlx-community; its DFlash 2 draft is RadixArk's (no license stated on its model
+# card). Each model's README.md comes along.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -78,29 +80,39 @@ fetch() {  # url dest
   fi
 }
 
+get_files() {  # repo rev dest "sha256 file" lines: each file, checked
+  mkdir -p "$3"
+  echo "$4" | while read -r sum file; do
+    [ -n "$file" ] || continue
+    out="$3/$file"
+    if [ -f "$out" ]; then
+      echo "have $file"
+      continue
+    fi
+    echo "downloading $file"
+    fetch "https://huggingface.co/$1/resolve/$2/$file" "$out.part"
+    got=$(shasum -a 256 "$out.part" | cut -d' ' -f1)
+    if [ "$got" != "$sum" ]; then
+      echo "Checksum mismatch for $file (got $got): removing it, run again to retry" >&2
+      rm -f "$out.part"
+      exit 1
+    fi
+    mv "$out.part" "$out"
+  done
+  # The model card (license and attribution); not checksummed, not needed to run.
+  [ -f "$3/README.md" ] || fetch "https://huggingface.co/$1/resolve/$2/README.md" "$3/README.md" || true
+}
+
 mkdir -p "$DEST/tiktoken"  # (Inkling's tokenizer lives there)
-echo "$FILES" | while read -r sum file; do
-  [ -n "$file" ] || continue
-  out="$DEST/$file"
-  if [ -f "$out" ]; then
-    echo "have $file"
-    continue
-  fi
-  echo "downloading $file"
-  fetch "https://huggingface.co/$REPO/resolve/$REV/$file" "$out.part"
-  got=$(shasum -a 256 "$out.part" | cut -d' ' -f1)
-  if [ "$got" != "$sum" ]; then
-    echo "Checksum mismatch for $file (got $got): removing it, run again to retry" >&2
-    rm -f "$out.part"
-    exit 1
-  fi
-  mv "$out.part" "$out"
-done
-# The model card (license and attribution); not checksummed, not needed to run.
-[ -f "$DEST/README.md" ] || fetch "https://huggingface.co/$REPO/resolve/$REV/README.md" "$DEST/README.md" || true
-# Qwen4: the MTP head (speculative decoding), which the 4-bit release leaves out.
+get_files "$REPO" "$REV" "$DEST" "$FILES"
 if [ "$LINK" = "qwen4-35b-a3b" ]; then
+  # The MTP head (speculative decoding), which the 4-bit release leaves out.
   python3 -I "$ROOT/tools/fetch_qwen4_mtp.py" "$DEST"
+  # The DFlash 2 draft model (block speculative decoding), 0.8 GB.
+  get_files "RadixArk/Qwen4-35B-A3B-Dflash2" "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7" "$DEST/dflash2" "
+62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f config.json
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d model.safetensors
+"
 fi
 
 ln -sfn "$DEST" "$ROOT/$LINK"

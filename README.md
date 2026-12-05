@@ -13,13 +13,15 @@ A fast local runner on Apple Silicon for two mixture-of-experts models, **Inklin
   | **inkspeed (speculation depth 3)** | **131** | **97** |
 
 - **Qwen4-35B-A3B** is a port of mlx-lm's Qwen4 model (bit-exact with it when built against
-  MLX 0.32.4) that speculates with the model's own MTP head. Greedy decode on an M3 Ultra:
+  MLX 0.32.4). It speculates with the model's own MTP head and with RadixArk's DFlash 2 draft
+  model, round by round, whichever is producing more. Greedy decode on an M3 Ultra:
 
-  | engine | tok/s |
-  |---|---|
-  | mlx-lm (Qwen4 branch) | 62 |
-  | inkspeed, no speculation | 75–79 |
-  | **inkspeed, MTP speculation** | **~100** |
+  | engine | code tok/s | prose tok/s |
+  |---|---|---|
+  | mlx-lm (Qwen4 branch) | 62 | |
+  | inkspeed, no speculation | 73–79 | 73 |
+  | inkspeed, MTP speculation | 97–102 | 79–81 |
+  | **inkspeed, MTP + DFlash 2** | **105–123** | **77** |
 
   See [docs/qwen4.md](docs/qwen4.md).
 
@@ -31,7 +33,7 @@ by keeping only the experts in use in memory (see [Small machines](#small-machin
 ## Use it
 
 You need an Apple Silicon Mac with macOS 14 or later, Xcode, and disk for the weights: about
-16 GB for Inkling 2 Mini, 33 GB for Qwen4.
+16 GB for Inkling 2 Mini, 34 GB for Qwen4.
 
 ```sh
 git clone --recursive https://github.com/evanphx/inkspeed.git && cd inkspeed
@@ -40,9 +42,9 @@ make                  # builds MLX (third_party/mlx, a few minutes the first tim
 ./download_model.sh   # 15.7 GB from Hugging Face (checksummed, resumable); links ./inkling2-mini
 ```
 
-For Qwen4-35B-A3B, run `./download_model.sh qwen4` (31.3 GB, plus 1.7 GB for the MTP head that
-speculation uses; linked as `./qwen4-35b-a3b`) and pass `-m ./qwen4-35b-a3b`. Its thinking
-effort is `off`, `low`, `high` or `xhigh`.
+For Qwen4-35B-A3B, run `./download_model.sh qwen4` (31.3 GB, plus 1.7 GB for the MTP head and
+0.8 GB for the DFlash 2 draft that speculation uses; linked as `./qwen4-35b-a3b`) and pass
+`-m ./qwen4-35b-a3b`. Its thinking effort is `off`, `low`, `high` or `xhigh`.
 
 MLX is built from source at the version MTPLX uses and linked into the binary. To use
 Homebrew's MLX instead, run `brew install mlx` and then `make MLX=brew`. That route needs no
@@ -94,7 +96,7 @@ It turns on by itself and sizes itself to half the machine:
 | model | normal mode needs | 16 GB Mac | 24 GB Mac |
 |---|---|---|---|
 | Inkling 2 Mini | ~17 GB, 131 tok/s | 7.5–8.4 GB, ~41 tok/s | normal mode fits |
-| Qwen4-35B-A3B | ~23 GB, 90–100 tok/s | 8.3–9.2 GB, 32 tok/s | 12.3 GB, 38 tok/s |
+| Qwen4-35B-A3B | ~24 GB, 77–123 tok/s | 8.3–9.2 GB, 32 tok/s | 12.3 GB, 38 tok/s |
 
 Speculative decoding keeps working, and long prompts run their experts in batches, so each
 prompt piece reads a layer's experts about once (a 4K-token Qwen4 prompt in 7.4 s at 16 GB). The
@@ -150,4 +152,6 @@ and whitespace text (`inkspeed tokenize`).
 
 The weights are Thinking Machines Lab's Inkling 2 Mini (Apache-2.0), as quantized for Apple
 Silicon by MTPLX (the Bare-Speed pack), and the Qwen team's Qwen4-35B-A3B (Apache-2.0), as
-converted to MLX 4-bit by mlx-community, with the MTP head from Qwen's own checkpoint.
+converted to MLX 4-bit by mlx-community, with the MTP head from Qwen's own checkpoint and
+RadixArk's DFlash 2 draft (its model card states no license). The DFlash 2 draft code is ported
+from [z-lab/dflash](https://github.com/z-lab/dflash) (MIT).

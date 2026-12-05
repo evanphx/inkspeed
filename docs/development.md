@@ -54,6 +54,8 @@ their own linker, which then fails with `tapi error: unknown architecture arm64e
 | `inkspeed profile [steps] [width]` | graph-build and eval time per forward (after warm-up); width > 1 feeds distinct text rows like a real verify |
 | `inkspeed ebench [width]` | the expert block alone over 48 visits with real weights (wide vs MLX) |
 | `inkspeed tokenize "text"` | tokenizer check (default: the golden chat prompt) |
+| `inkspeed qcommit -m ./qwen4-35b-a3b` | Qwen4 rollback exactness: verify 2 or 8 rows, keep k; the dropped rows mustn't change the next token's logits |
+| `inkspeed qrows -m ./qwen4-35b-a3b` | Qwen4: the time of one taped verify pass of 1–16 rows of new text |
 
 Environment knobs:
 
@@ -79,9 +81,13 @@ Environment knobs:
 | `INKSPEED_GOLDEN_ROWS=1` | `golden`: KL and argmax match for every prompt row (Qwen4: by 512-row stretch) |
 | `INKSPEED_PREFILL=N` | Qwen4: prompt piece size (default 2048, as mlx-lm; low-memory mode 1024) |
 | `INKSPEED_NODES=1` | Qwen4: a decode step's ops by primitive (`profile` has it for Inkling) |
-| `INKSPEED_MTP=0` | Qwen4: no MTP speculation (the plain, bit-exact decode path) |
-| `INKSPEED_CHECK=1` | Qwen4, greedy: read the finished text again in one pass and count emitted tokens that weren't its top choice |
-| `INKSPEED_TIMING=1` | Qwen4: per-token (or, with MTP, per-round) time, and how many guesses were right |
+| `INKSPEED_MTP=0` | Qwen4: no MTP speculation (with `INKSPEED_DFLASH=0` too: the plain, bit-exact decode path) |
+| `INKSPEED_DFLASH=0` | Qwen4: don't use the DFlash 2 draft (`=1` uses it in low-memory mode too) |
+| `INKSPEED_DRAFT=dir` | Qwen4: the DFlash 2 draft's directory (default: `dflash2/` in the model) |
+| `INKSPEED_DFLASH_ROWS=N` | Qwen4: always verify N rows of the draft's (no MTP rounds, no adaptive length) |
+| `INKSPEED_DFLASH_DEBUG=1` | Qwen4: print each speculation round's proposals and the target's tokens |
+| `INKSPEED_CHECK=1` | Qwen4, greedy: read the finished text again in one pass and count emitted tokens that weren't its top choice (`=2`: also a token-at-a-time replay) |
+| `INKSPEED_TIMING=1` | Qwen4: per-token (or, speculating, per-round) time, how many proposals were kept, and the peak memory |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |
