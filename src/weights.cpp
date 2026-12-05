@@ -1,5 +1,7 @@
 #include "weights.h"
 
+#include "files.h"
+
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -8,10 +10,8 @@
 namespace inkling {
 namespace fs = std::filesystem;
 
-static json read_json(const fs::path& p) {
-  std::ifstream f(p);
-  if (!f) throw std::runtime_error("cannot open " + p.string());
-  return json::parse(f);
+static json read_json(const ModelFiles& files, const std::string& name) {
+  return json::parse(files.text(name));
 }
 
 mx::array linear(const mx::array& x, const Weight& W) {
@@ -22,21 +22,21 @@ mx::array linear(const mx::array& x, const Weight& W) {
 }
 
 Checkpoint Checkpoint::load(const std::string& dir_s, bool include_draft) {
-  fs::path dir(dir_s);
+  auto& files = ModelFiles::at(dir_s);
   Checkpoint ck;
   ck.dir = dir_s;
-  ck.config = read_json(dir / "config.json");
+  ck.config = read_json(files, "config.json");
   if (ck.config.value("model_type", "") != "inkling2_loop")
     throw std::runtime_error("expected an Inkling 2 Mini (inkling2_loop) checkpoint");
   ck.text = ck.config["text_config"];
 
-  auto index = read_json(dir / "model.safetensors.index.json")["weight_map"];
+  auto index = read_json(files, "model.safetensors.index.json")["weight_map"];
   std::set<std::string> shards;
   for (auto& [k, v] : index.items()) shards.insert(v.get<std::string>());
 
   const std::string llm = "model.llm.";
   for (auto& shard : shards) {
-    auto [arrays, meta] = mx::load_safetensors((dir / shard).string());
+    auto [arrays, meta] = mx::load_safetensors(files.reader(shard));
     for (auto& [k, a] : arrays) {
       if (k.rfind(llm, 0) != 0) continue;  // vision tower stays on disk
       ck.tensors.insert_or_assign(k.substr(llm.size()), a);
@@ -50,7 +50,7 @@ Checkpoint Checkpoint::load(const std::string& dir_s, bool include_draft) {
   }
 
   // Trained activation precision of the routed experts, per layer.
-  auto quant = read_json(dir / "hf_quant_config.json");
+  auto quant = read_json(files, "hf_quant_config.json");
   std::unordered_map<std::string, std::string> modes;
   for (auto& g : quant["model"]["parameter_groups"]) {
     auto m = g["compute_dtype"].get<std::string>();
@@ -65,8 +65,8 @@ Checkpoint Checkpoint::load(const std::string& dir_s, bool include_draft) {
     ck.expert_modes.push_back(a);
   }
 
-  if (include_draft && fs::exists(dir / "mtp.safetensors")) {
-    auto [arrays, meta] = mx::load_safetensors((dir / "mtp.safetensors").string());
+  if (include_draft && files.exists("mtp.safetensors")) {
+    auto [arrays, meta] = mx::load_safetensors(files.reader("mtp.safetensors"));
     ck.draft = std::move(arrays);
   }
   return ck;

@@ -9,6 +9,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "files.h"
+
 // Minimal ICU C API (macOS libicucore exports these unversioned).
 extern "C" {
 typedef uint16_t UChar;
@@ -104,9 +106,9 @@ static std::string b64decode(const std::string& in) {
 }
 
 Tokenizer::Tokenizer(const std::string& dir_s) {
-  fs::path dir(dir_s);
-  std::ifstream ranks(dir / "tiktoken" / "tokenizer.model");
-  if (!ranks) throw std::runtime_error("missing tiktoken/tokenizer.model");
+  auto& files = ModelFiles::at(dir_s);
+  if (!files.exists("tiktoken/tokenizer.model")) throw std::runtime_error("missing tiktoken/tokenizer.model");
+  std::istringstream ranks(files.text("tiktoken/tokenizer.model"));
   std::string tok;
   int rank;
   while (ranks >> tok >> rank) {
@@ -115,8 +117,7 @@ Tokenizer::Tokenizer(const std::string& dir_s) {
     if (rank >= static_cast<int>(bytes_.size())) bytes_.resize(rank + 1);
     bytes_[rank] = b;
   }
-  std::ifstream tj(dir / "tokenizer.json");
-  auto j = json::parse(tj);
+  auto j = json::parse(files.text("tokenizer.json"));
   for (auto& t : j["added_tokens"]) {
     special_[t["content"].get<std::string>()] = t["id"].get<int>();
     id_to_special_[t["id"].get<int>()] = t["content"].get<std::string>();
@@ -170,7 +171,7 @@ void Tokenizer::bpe(const std::string& piece, std::vector<int>& out) const {
   }
 }
 
-std::vector<int> Tokenizer::encode(const std::string& text) const {
+std::vector<int> Tokenizer::encode(const std::string& text, bool specials) const {
   std::vector<int> out;
   auto* re = static_cast<URegularExpression*>(regex_);
   auto plain = [&](const std::string& span) {
@@ -183,6 +184,10 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
       bpe(to_u8(u.data() + a, b - a), out);
     }
   };
+  if (!specials) {
+    plain(text);
+    return out;
+  }
   // Split around special tokens (longest match at the earliest position).
   size_t pos = 0;
   while (pos < text.size()) {

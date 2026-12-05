@@ -32,12 +32,23 @@ add_library(inkling STATIC
   src/gputime.cpp
   src/dispatch.cpp
   src/expert_cache.cpp
+  src/files.cpp
+  src/chat.cpp
+  src/session.cpp
+  src/cli.cpp
+  src/server.cpp
 )
 target_include_directories(inkling PUBLIC src ${MLX_PY_DIR}/include/metal_cpp)
-target_link_libraries(inkling PUBLIC mlx nlohmann_json::nlohmann_json icucore "-framework QuartzCore")
+target_link_libraries(inkling PUBLIC mlx nlohmann_json::nlohmann_json icucore edit "-framework QuartzCore")
 target_compile_options(inkling PUBLIC -Wall -Wno-sign-compare)
 set_target_properties(inkling PROPERTIES BUILD_RPATH "${MLX_PY_DIR}/lib")
 
 add_executable(inkspeed src/main.cpp)
 target_link_libraries(inkspeed PRIVATE inkling)
 set_target_properties(inkspeed PROPERTIES BUILD_RPATH "${MLX_PY_DIR}/lib")
+
+# The launcher of a distributable single-file inkspeed (tools/mkdist.py appends the runtime and
+# the weights to it). It links nothing from MLX.
+add_executable(inkspeed-stub src/stub.cpp)
+target_include_directories(inkspeed-stub PRIVATE src)
+target_link_libraries(inkspeed-stub PRIVATE nlohmann_json::nlohmann_json)

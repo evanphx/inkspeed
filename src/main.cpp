@@ -7,6 +7,7 @@
 #include <ctime>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <string>
@@ -18,6 +19,11 @@
 #include "model.h"
 #include "gputime.h"
 #include "tokenizer.h"
+#include "files.h"
+#include "frontends.h"
+#include "chat.h"
+
+#include <mach-o/dyld.h>
 
 using namespace inkling;
 using clk = std::chrono::steady_clock;
@@ -26,9 +32,44 @@ static double secs(clk::time_point a, clk::time_point b) {
   return std::chrono::duration<double>(b - a).count();
 }
 
-static std::string pack_default() {
+// Where the model is, first found of:
+//   -m PATH | $INKSPEED_MODEL ($INKSPEED_PACK) | the launcher itself, if built with the weights |
+//   ./inkling2-mini (what download_model.sh links) | inkling2-mini next to the program |
+//   ~/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed (where MTPLX keeps it)
+// PATH is a model directory or a pack (a file made by tools/mkdist.py).
+static std::string find_model(const std::string& flag) {
+  if (!flag.empty()) return flag;
+  for (const char* v : {"INKSPEED_MODEL", "INKSPEED_PACK"})
+    if (const char* p = std::getenv(v)) return p;
+  auto has_config = [](const std::string& p) {
+    try {
+      return inkling::ModelFiles::at(p).exists("config.json");
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+  std::vector<std::string> tries;
+  const char* launcher = std::getenv("INKSPEED_LAUNCHER");
+  if (launcher) tries.push_back(launcher);
+  tries.push_back("inkling2-mini");
+  std::string prog = launcher ? launcher : "";
+  if (prog.empty()) {
+    uint32_t n = 0;
+    _NSGetExecutablePath(nullptr, &n);
+    prog.resize(n);
+    if (_NSGetExecutablePath(prog.data(), &n) != 0) prog.clear();
+    prog = prog.c_str();
+  }
+  if (auto slash = prog.rfind('/'); slash != std::string::npos)
+    tries.push_back(prog.substr(0, slash) + "/inkling2-mini");
   const char* home = std::getenv("HOME");
-  return std::string(home ? home : "") + "/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed";
+  tries.push_back(std::string(home ? home : "") +
+                  "/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed");
+  for (auto& t : tries)
+    if (has_config(t)) return t;
+  throw std::runtime_error(
+      "no model found. Download it with ./download_model.sh (it links ./inkling2-mini), or pass "
+      "-m /path/to/model");
 }
 
 // Keep the model's buffers resident (wired) so the OS cannot page them out between steps; under
@@ -426,6 +467,44 @@ static int cmd_speculate(const std::string& pack, const std::string& prompt, int
   return 0;
 }
 
+// Continuation check (what a multi-turn chat does): the last-row logits of a prompt prefilled
+// whole vs. prefilled in two pieces on the same cache (first piece 8+ rows: the reference path;
+// then the fused path for pieces of <= 8 rows).
+static int cmd_checkprefix(const std::string& pack) {
+  Tokenizer tok(pack);
+  Model m = load_model(pack);
+  auto ids = tok.chat_prompt(
+      "Here is a list of things to remember: the blue key opens the shed, the red key opens the "
+      "garage, the green key is lost. Which key opens the garage? Answer in one word.");
+  int T = ids.size();
+  auto run = [&](std::vector<int> cuts) {
+    auto cache = m.make_cache();
+    std::optional<mx::array> last;
+    int a = 0;
+    cuts.push_back(T);
+    for (int b : cuts) {
+      auto h = m.forward(mx::array(ids.data() + a, {1, b - a}, mx::int32), cache).hidden;
+      last = m.head(mx::slice(h, {0, b - a - 1, 0}, {1, b - a, h.shape(2)}));
+      mx::eval(*last);
+      a = b;
+    }
+    return mx::reshape(*last, {-1});
+  };
+  auto ref = run({});
+  int bad = 0;
+  for (auto cuts : std::vector<std::vector<int>>{{T / 2}, {T - 5}, {T - 1}, {20, 40, T - 3}}) {
+    auto got = run(cuts);
+    auto lp = mx::subtract(ref, mx::logsumexp(ref, -1)), lq = mx::subtract(got, mx::logsumexp(got, -1));
+    float kl = mx::sum(mx::multiply(mx::exp(lp), mx::subtract(lp, lq))).item<float>();
+    int am = mx::argmax(ref).item<int>(), bm = mx::argmax(got).item<int>();
+    printf("cuts at");
+    for (int c : cuts) printf(" %d", c);
+    printf(" of %d: KL %.2e | argmax %s (%s)\n", T, kl, am == bm ? "same" : "DIFFERENT", tok.piece(bm).c_str());
+    bad += kl > 2e-2 || am != bm;
+  }
+  return bad ? 1 : 0;
+}
+
 // Rollback check: [verify 4 rows taped -> commit 2 -> step 1] must equal [step, step, step].
 static int cmd_checkspec(const std::string& pack) {
   Tokenizer tok(pack);
@@ -604,6 +683,24 @@ static int cmd_ebench(const std::string& pack, int W) {
   return 0;
 }
 
+static const char* kUsage =
+    "usage:\n"
+    "  inkspeed [options]                 chat (multi-turn; /help inside)\n"
+    "  inkspeed -p \"PROMPT\" [options]     answer one prompt and exit (thinking on stderr)\n"
+    "  inkspeed server [options]          OpenAI-compatible server (also: inkspeed-server)\n"
+    "\n"
+    "options:\n"
+    "  -m PATH          model directory or pack (default: ./inkling2-mini, see download_model.sh)\n"
+    "  --temp T         sampling temperature (default 1; 0 = greedy, the fastest)\n"
+    "  --effort E       thinking effort: none minimal low medium high max, or 0..0.99 (default 0.9)\n"
+    "  --nothink        thinking effort 0\n"
+    "  --hide-thinking  don't print the model's thinking\n"
+    "  -n N             most tokens per answer (default 32768)\n"
+    "  -d N             speculation depth (default 3)\n"
+    "  --host H --port P  server address (default 127.0.0.1:8000)\n"
+    "\n"
+    "development: inkspeed generate|speculate|golden|checkspec|profile|ebench|tokenize ...\n";
+
 int main(int argc, char** argv) {
   // MLX command buffers: by default a buffer is also cut at 50 MB of bound arrays, and every
   // expert launch binds a whole expert table (hundreds of MB), so buffers held a launch or two
@@ -611,15 +708,59 @@ int main(int argc, char** argv) {
   // Cut by launch count only. (Environment values set by the user win.)
   setenv("MLX_MAX_MB_PER_BUFFER", "1000000", 0);
   setenv("MLX_MAX_OPS_PER_BUFFER", "100", 0);
-  if (argc < 2) {
-    fprintf(stderr, "usage: inkspeed golden|tokenize|generate [pack] ...\n");
-    return 2;
+  std::string prog = argv[0];
+  prog = prog.substr(prog.rfind('/') + 1);
+  // `inkspeed [chat options]` chats; `inkspeed server` (or a link named inkspeed-server) serves.
+  std::string cmd = prog == "inkspeed-server" ? "server" : "chat";
+  int first = 1;
+  if (prog != "inkspeed-server" && argc > 1 && argv[1][0] != '-') cmd = argv[1], first = 2;
+  for (int i = 1; i < argc; ++i)
+    if (cmd == "help" || ((cmd == "chat" || cmd == "server") &&
+                          (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")))) {
+      fputs(kUsage, stdout);
+      return 0;
+    }
+  // Options every command takes: -m MODEL, -d DEPTH. The rest stay in args.
+  std::vector<std::string> args;
+  std::string model_flag;
+  int depth = 3;
+  for (int i = first; i < argc; ++i) {
+    std::string a = argv[i];
+    if ((a == "-m" || a == "--model") && i + 1 < argc) model_flag = argv[++i];
+    else if (a == "-d" && i + 1 < argc && (cmd == "chat" || cmd == "server")) depth = std::stoi(argv[++i]);
+    else args.push_back(a);
   }
-  std::string cmd = argv[1];
-  std::vector<std::string> args(argv + 2, argv + argc);
-  std::string pack = pack_default();
-  if (const char* p = std::getenv("INKSPEED_PACK")) pack = p;
+  std::string pack;
   try {
+    pack = find_model(model_flag);
+    if (cmd == "chat" || cmd == "server") {
+      inkling::ChatOptions co;
+      inkling::ServerOptions so;
+      for (size_t i = 0; i < args.size(); ++i) {
+        auto& a = args[i];
+        bool more = i + 1 < args.size();
+        if (cmd == "chat" && a == "-p" && more) co.prompt = args[++i];
+        else if (a == "-n" && more) co.max_new = so.default_max_tokens = std::stoi(args[++i]);
+        else if (a == "--temp" && more) co.temp = std::stof(args[++i]);
+        else if (a == "--effort" && more) co.effort = args[++i];
+        else if (a == "--nothink") co.effort = "0";
+        else if (a == "--hide-thinking") co.show_thinking = false;
+        else if (cmd == "server" && a == "--host" && more) so.host = args[++i];
+        else if (cmd == "server" && a == "--port" && more) so.port = std::stoi(args[++i]);
+        else {
+          fprintf(stderr, "inkspeed %s: unknown option %s (inkspeed --help)\n", cmd.c_str(), a.c_str());
+          return 2;
+        }
+      }
+      inkling::effort_text(co.effort);  // (validates)
+      wire_memory();
+      auto t0 = clk::now();
+      inkling::Engine engine(pack, depth);
+      fprintf(stderr, "[inkspeed] %s loaded in %.1fs | %.1f GB\n", pack.c_str(), secs(t0, clk::now()),
+              mx::get_active_memory() / 1e9);
+      if (cmd == "server") return inkling::run_server(engine, so);
+      return inkling::run_chat(engine, co);
+    }
     if (cmd == "mmatest") {  // fast_qmm_mma vs MLX quantized_matmul: error and GPU time
       for (int bits : {8})
         for (auto [N, K] : std::vector<std::pair<int, int>>{{9216, 2304}, {2304, 9216}, {3072, 2304}, {1024, 2304}})
@@ -657,6 +798,7 @@ int main(int argc, char** argv) {
     if (cmd == "golden") return cmd_golden(pack, args.empty() ? "golden/golden.safetensors" : args[0]);
     if (cmd == "ebench") return cmd_ebench(pack, args.empty() ? 1 : std::stoi(args[0]));
     if (cmd == "checkspec") return cmd_checkspec(pack);
+    if (cmd == "checkprefix") return cmd_checkprefix(pack);
     if (cmd == "profile") return cmd_profile(pack, args.empty() ? 32 : std::stoi(args[0]),
                                                    args.size() > 1 ? std::stoi(args[1]) : 1);
     if (cmd == "tokenize") return cmd_tokenize(pack, args.empty() ? "--chat-haiku" : args[0]);

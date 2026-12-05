@@ -1,5 +1,7 @@
 #include "expert_cache.h"
 
+#include "files.h"
+
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -77,22 +79,20 @@ int expert_slots_requested() {
 
 ExpertCache::ExpertCache(const std::string& dir, int layers, int slots, mx::Dtype scale_dtype)
     : slots_(slots) {
-  std::ifstream in(dir + "/model.safetensors.index.json");
-  json index = json::parse(in)["weight_map"];
+  auto& files = ModelFiles::at(dir);
+  json index = json::parse(files.text("model.safetensors.index.json"))["weight_map"];
   std::map<std::string, std::pair<int, json>> headers;  // shard -> (fd, header)
   auto header = [&](const std::string& shard) -> std::pair<int, json>& {
     auto it = headers.find(shard);
     if (it != headers.end()) return it->second;
-    std::string path = dir + "/" + shard;
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("expert cache: cannot open " + path);
-    fds_.push_back(fd);
+    auto sl = files.slice(shard);  // (the descriptor belongs to the model source)
+    int fd = sl.fd;
     uint64_t n = 0;
-    if (pread(fd, &n, 8, 0) != 8) throw std::runtime_error("expert cache: bad header " + path);
+    if (pread(fd, &n, 8, sl.offset) != 8) throw std::runtime_error("expert cache: bad header " + sl.label);
     std::string h(n, '\0');
-    if (pread(fd, h.data(), n, 8) != static_cast<ssize_t>(n)) throw std::runtime_error("expert cache: bad header");
+    if (pread(fd, h.data(), n, sl.offset + 8) != static_cast<ssize_t>(n)) throw std::runtime_error("expert cache: bad header");
     json j = json::parse(h);
-    j["__base"] = 8 + n;
+    j["__base"] = sl.offset + 8 + n;
     return headers.emplace(shard, std::make_pair(fd, j)).first->second;
   };
   const char* names[4] = {"w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"};
@@ -123,9 +123,7 @@ ExpertCache::ExpertCache(const std::string& dir, int layers, int slots, mx::Dtyp
           slots, gb);
 }
 
-ExpertCache::~ExpertCache() {
-  for (int fd : fds_) close(fd);
-}
+ExpertCache::~ExpertCache() = default;
 
 mx::array ExpertCache::ensure(int layer, const std::vector<uint32_t>& experts) {
   auto& L = L_[layer];

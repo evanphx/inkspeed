@@ -10,7 +10,9 @@ class Tokenizer {
  public:
   explicit Tokenizer(const std::string& pack_dir);
   ~Tokenizer();
-  std::vector<int> encode(const std::string& text) const;  // special tokens recognized
+  // specials: text like "<|end_message|>" becomes that special token; otherwise it is plain text
+  // (what user-supplied content needs, so it cannot forge message boundaries).
+  std::vector<int> encode(const std::string& text, bool specials = true) const;
   std::string decode(const std::vector<int>& ids) const;
   std::string piece(int id) const;  // bytes of one token (special tokens as text)
   int special(const std::string& name) const;  // "<|end_message|>" -> id

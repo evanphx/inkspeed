@@ -6,6 +6,74 @@ built on MLX's C++ API so that kernels can be swapped and measured one op at a t
 Its default output is **bit-exact** with MTPLX's own Python model: prefill logits, decode
 logits, and the drafter's capture features all have a max |diff| of 0.
 
+## Quick start
+
+```sh
+make                      # build ./inkspeed (needs the MLX venv: see Build)
+./download_model.sh       # the weights, 15.7 GB, from Hugging Face; links ./inkling2-mini
+./inkspeed                # chat
+```
+
+The layout follows [ds4](https://github.com/antirez/ds4): one program for one model, with the
+weights downloaded separately by a script.
+
+| | |
+|---|---|
+| `./inkspeed` | multi-turn chat. `/help` lists commands (`/read FILE`, `/reset`, `/effort`, `/temp`, `/thinking`). Ctrl+C stops an answer. The context (KV cache) is kept between turns, so a turn prefills only what it adds. |
+| `./inkspeed -p "prompt"` | answer one prompt and exit. The answer goes to stdout and the thinking to stderr. |
+| `./inkspeed server` (or `./inkspeed-server`) | OpenAI-compatible API on `127.0.0.1:8000/v1`: chat completions with streaming and tool calls; thinking is returned as `reasoning_content`. |
+
+Options: `-m PATH`, `--temp T` (default 1, the model's; 0 is greedy and fastest), `--effort E`
+(thinking effort: `none`..`max` or 0–0.99, default 0.9), `--nothink`, `--hide-thinking`, `-n N`,
+`-d N` (speculation depth), `--host`/`--port`. Everything runs with speculative decoding.
+
+The model is looked for, in this order, at:
+1. `-m PATH`
+2. `$INKSPEED_MODEL`
+3. inside the program (see `make dist-full`)
+4. `./inkling2-mini`
+5. `inkling2-mini` next to the program
+6. MTPLX's copy (`~/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed`)
+
+`PATH` is a model directory or a pack file.
+
+### Server notes
+
+- One request runs at a time; other requests wait their turn.
+- The last request's context is kept. A follow-up that extends it is prefilled only from where it
+  differs, provided the assistant's `reasoning_content` is sent back. Otherwise the whole prompt
+  is prefilled again, at about 480 tok/s: 13.5 s for a 6,500-token prompt.
+- Unsupported: `stop` sequences, `n` > 1, images, and authentication. With `--host 0.0.0.0`,
+  anyone who can reach the port can use the server.
+
+## Distributing
+
+`make dist` writes `dist/inkspeed`, a single 0.21 GB file that runs on any Apple Silicon Mac with
+nothing installed. It holds:
+- a small launcher (`src/stub.cpp`);
+- inkspeed;
+- MLX's two libraries and its Metal kernels.
+
+On first run the launcher unpacks these into `~/Library/Caches/inkspeed/<hash>` and runs inkspeed
+from there. Ship it next to `download_model.sh`. Make a link named `inkspeed-server` to it for
+server mode.
+
+`make dist-full` writes `dist/inkspeed-inkling2-mini` (15.6 GB): the same file with the weights
+appended (minus the unused vision tower). It runs with no download, and the weights are read from
+the file in place. The format is in `src/files.h`.
+
+Two caveats:
+- **First run is slow.** The first run of a fresh install decodes at about a third of full speed
+  (31 vs 106 tok/s), because macOS compiles and caches every Metal kernel for the new binary.
+  Later runs are at full speed.
+- **Code signing.** The file is ad-hoc signed, and the payload after the code makes
+  `codesign --verify` fail ("main executable failed strict validation"). It runs as downloaded with
+  curl. A browser download gets quarantined, and Gatekeeper then wants a notarized app; clear it
+  with `xattr -d com.apple.quarantine`.
+
+The weights are Thinking Machines Lab's Inkling 2 Mini under Apache-2.0, as quantized by MTPLX. The
+model card (`README.md`) goes along in `dist-full` and in what `download_model.sh` fetches.
+
 ## Build
 
 ```sh
@@ -17,8 +85,8 @@ cmake -S . -B build && cmake --build build -j
 The build uses Xcode's macOS SDK. This machine's Command Line Tools ship a macOS 27 SDK that is
 newer than their own linker, which then fails with `tapi error: unknown architecture arm64e.x1`.
 
-The weights come from the MTPLX pack (`mtplx pull Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed`).
-Set `INKSPEED_PACK=/path` to use a different pack directory.
+`make` wraps these (and links `./inkspeed` and `./inkspeed-server`); `make check` runs the
+correctness checks.
 
 ## Commands
 
@@ -28,6 +96,7 @@ Set `INKSPEED_PACK=/path` to use a different pack directory.
 | `inkspeed speculate "prompt" [-n N] [-d depth] [--temp T] [-q]` | DSpark draft + verify speculative decoding |
 | `inkspeed golden [golden/golden.safetensors]` | compare against MTPLX's Python model (see `tools/golden.py`) |
 | `inkspeed checkspec` | verify-then-rollback correctness checks |
+| `inkspeed checkprefix` | a prompt prefilled whole vs. in pieces on one cache (what multi-turn chat relies on) |
 | `inkspeed profile [steps] [width]` | graph-build and eval time per forward (after warm-up); width > 1 feeds distinct text rows like a real verify |
 | `inkspeed ebench [width]` | the expert block alone over 48 visits with real weights (wide vs MLX) |
 | `inkspeed tokenize "text"` | tokenizer check (default: the golden chat prompt) |
@@ -439,6 +508,11 @@ Also fixed while getting under 8 GB, in both modes:
 Normal mode's peak went 16.4 -> 16.2 GB.
 
 ## What to try next
+
+- **Long contexts.** Every number above is for short prompts. With a 6,500-token prompt, prefill
+  runs at 480 tok/s and decode drops from 106 to 45 tok/s. The global-attention visits read the
+  whole cache every step, which suggests that attention (or how it reads the cache) is what grows.
+  It hasn't been profiled yet.
 
 - **Launch replay** (MTPLX's route): record a step's launches once and replay them. With
   pipelined rounds the CPU work is mostly hidden behind the GPU, and ~0.4 ms of idle is left a

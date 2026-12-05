@@ -43,7 +43,6 @@ class ExpertCache {
     std::vector<uint64_t> last_use;               // slot -> tick
   };
   std::vector<Layer> L_;
-  std::vector<int> fds_;
   int slots_;
   uint64_t tick_ = 0;
   // stats

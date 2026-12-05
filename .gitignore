@@ -5,3 +5,8 @@ __pycache__/
 *.trace
 # Regenerate with tools/golden.py (MTPLX's venv python); 43 MB
 golden/*.safetensors
+dist/
+/inkspeed
+/inkspeed-server
+/inkling2-mini
+/models/
