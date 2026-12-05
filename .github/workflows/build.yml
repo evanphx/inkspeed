@@ -1,0 +1,71 @@
+# Does inkspeed build? GitHub's macOS runners have no copy of the 15 GB weights and only a virtual
+# GPU, so this compiles and smoke-tests the binaries without a model. The correctness checks
+# (`make check`) and benchmarks run on a real Mac.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  vendored:
+    name: vendored MLX (default)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Tools
+        run: |
+          brew install nlohmann-json ccache
+          # Newer Xcodes ship the Metal compiler as a separate download.
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx metal --version
+
+      # MLX's build uses ccache when it is installed; keep its cache between runs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('.gitmodules') }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.os }}-${{ hashFiles('.gitmodules') }}-
+
+      - name: Build
+        run: make
+
+      - name: Smoke test
+        run: |
+          ./inkspeed --help
+          ./inkspeed-server --help
+          otool -L build/inkspeed
+
+      - name: Distributable
+        run: |
+          make dist
+          mkdir -p "$RUNNER_TEMP/clean" && cp dist/inkspeed "$RUNNER_TEMP/clean/"
+          cd "$RUNNER_TEMP/clean"
+          INKSPEED_CACHE_DIR="$RUNNER_TEMP/cache" ./inkspeed --help
+          ls -la "$RUNNER_TEMP"/cache/*
+
+      - name: Scripts
+        run: |
+          sh -n download_model.sh
+          python3 -I -m py_compile tools/mkdist.py bench/servers.py bench/routesim.py
+
+  brew:
+    name: Homebrew MLX
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: brew install mlx nlohmann-json
+
+      - name: Build
+        run: make MLX=brew
+
+      - name: Smoke test
+        run: |
+          ./inkspeed --help
+          otool -L build/inkspeed
