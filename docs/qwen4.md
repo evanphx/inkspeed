@@ -1,8 +1,40 @@
 # Qwen4-35B-A3B: port plan
 
-Status: spike done, port not started. This is the plan for running Qwen4-35B-A3B (Apache-2.0,
-released 2026-12-04) in inkspeed next to Inkling 2 Mini. `-m` will pick the model from its
-`config.json`.
+Qwen4-35B-A3B (Apache-2.0, released 2026-12-04) runs in inkspeed next to Inkling 2 Mini. `-m`
+picks the model from its `config.json`.
+
+## Status
+
+Phases 1–4 are done: the model interface, the tokenizer and chat encoding, the reference port,
+and integration. Speed (phase 5) has not started.
+
+- **Tokenizer:** 11 of 11 test strings tokenize exactly as Hugging Face's tokenizer does.
+- **Chat encoding:** 6 of 6 conversations render token for token as the reference encoder
+  (`encoding_qwen4.py`).
+  - The conversations cover tools, tool calls with string and object arguments, reordered tool
+    results, reasoning history, multi-part content, `off` effort, and control tokens typed into
+    user text.
+- **Model, bit-exact with mlx-lm** (max |diff| 0) when built against MLX 0.32.4
+  (`make MLX=brew`), with the reference on 0.32.5:
+  - every row of a 30-token prompt and 32 decode steps;
+  - every row of a 4,247-token prompt and 32 decode steps at that context. Past the 2,048-token
+    budget, the QSA indexer picks the attended blocks. That test uses mlx-lm's masked dense
+    path (`tools/qwen4_golden.py --dense`); its fused sparse kernel rounds differently.
+- **Default build (MLX 0.32.2):** close but not exact against the reference: prompt argmax
+  86.7%, mean KL 0.028; decode 93.8%, 0.024.
+  - The cause is the `quantized_matmul` rounding change after 0.32.2 (see findings).
+  - Inkling needs 0.32.2 to be exact with MTPLX, and Qwen4 needs 0.32.4 or later to be exact
+    with mlx-lm.
+- **Chat, `-p` and the server all work**, including streaming, tool calls and multi-turn cache
+  reuse.
+
+| | inkspeed | mlx-lm (PR #2140) |
+|---|---|---|
+| decode, short context | 45–52 tok/s | 62 tok/s |
+| peak memory | about 20 GB + KV (the n-gram table stays on disk) | 31.5 GB |
+
+Decode isn't pipelined yet. The n-gram rows are read from disk on the CPU, so each token's id
+has to reach the CPU before the next step can be built.
 
 ## Sources
 
@@ -84,6 +116,17 @@ released 2026-12-04) in inkspeed next to Inkling 2 Mini. `-m` will pick the mode
      router, small norms).
    - MTP speculation: fetch and quantize the MTP head, and tape DeltaNet state for rollback
      (2 MB a layer × 30 layers a verify row, or recompute from saved inputs).
+
+## Next: speed
+
+1. **Pipelined decode.** Options: keep the n-gram table resident where memory allows (11.5 GB)
+   and hash on the GPU, or prefetch the rows for the guessed tokens. Either lets the next step be
+   queued before the current one finishes.
+2. **Graph and kernels.** Profile (`INKSPEED_GPUTIME`), then fuse the per-layer glue: the
+   hyper-connection mixers, router and norms. The DeltaNet step already uses mlx-lm's kernel.
+3. **MTP speculation.** Fetch the MTP head (below) and tape the DeltaNet state for rollback.
+4. **Long contexts.** Decode at 4K context runs at about 10–25 tok/s, because the attention mask
+   is rebuilt as a dense array every step. Gather the selected keys instead, as mlx-lm does.
 
 ## Expectations
 

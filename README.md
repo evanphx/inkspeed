@@ -2,7 +2,8 @@
 
 A fast local runner for **Inkling 2 Mini** on Apple Silicon. It's a C++ port of
 [MTPLX](https://mtplx.com)'s model, built on MLX's C++ API, with its own Metal kernels for
-decode and speculative decoding. On an M3 Ultra:
+decode and speculative decoding. It also runs **Qwen4-35B-A3B** (a first port, bit-exact with
+mlx-lm, not yet tuned; see [docs/qwen4.md](docs/qwen4.md)). Inkling 2 Mini on an M3 Ultra:
 
 | engine | code tok/s | prose tok/s |
 |---|---|---|
@@ -27,6 +28,9 @@ make                  # builds MLX (third_party/mlx, a few minutes the first tim
 ./download_model.sh   # 15.7 GB from Hugging Face (checksummed, resumable); links ./inkling2-mini
 ```
 
+For Qwen4-35B-A3B, run `./download_model.sh qwen4` (31.3 GB, linked as `./qwen4-35b-a3b`) and
+pass `-m ./qwen4-35b-a3b`. Its thinking effort is `off`, `low`, `high` or `xhigh`.
+
 MLX is built from source at the version MTPLX uses and linked into the binary. To use
 Homebrew's MLX instead, run `brew install mlx` and then `make MLX=brew`. That route needs no
 Metal compiler and builds in seconds, but Homebrew's newer MLX rounds a little differently (see
@@ -50,8 +54,8 @@ Options:
 Without `-m`, inkspeed looks for the model in this order:
 1. `$INKSPEED_MODEL`
 2. inside the program
-3. `./inkling2-mini`
-4. `inkling2-mini` next to the program
+3. `./inkling2-mini`, then `./qwen4-35b-a3b`
+4. the same next to the program
 5. MTPLX's own copy in `~/.mtplx/models`
 
 The server runs one request at a time and has no authentication. A follow-up request that
@@ -85,6 +89,10 @@ numerics, so compare runs of the same build. For a breakdown of where the time g
   "kept 4/4 … argmax DIFFERENT" line is a known bf16 near-tie, not a failure.
 - **`checkprefix`** checks multi-turn chat: a prompt prefilled in pieces on one cache must match
   the same prompt prefilled whole (KL about 1e-9).
+
+For Qwen4, `inkspeed golden -m ./qwen4-35b-a3b` compares against mlx-lm. Make the reference
+data with `tools/qwen4_golden.py`, which needs mlx-lm's Qwen4 branch. It is bit-exact on an
+MLX 0.32.4 build (see [docs/qwen4.md](docs/qwen4.md)).
 
 The tokenizer matches Hugging Face `tokenizers` on the chat prompt and on mixed Unicode, digit
 and whitespace text (`inkspeed tokenize`).

@@ -71,6 +71,7 @@ add_library(inkling STATIC
   src/engine.cpp
   src/inkling_runner.cpp
   src/qwen4/chat.cpp
+  src/qwen4/model.cpp
   src/cli.cpp
   src/server.cpp
 )

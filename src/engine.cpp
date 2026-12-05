@@ -8,6 +8,7 @@
 #include "files.h"
 #include "inkling_runner.h"
 #include "qwen4/chat.h"
+#include "qwen4/model.h"
 
 namespace inkling {
 
@@ -27,7 +28,7 @@ std::unique_ptr<Engine> load_engine(const std::string& path, int depth, bool wit
     e->name = "qwen4-35b-a3b";
     e->tok = std::make_unique<Tokenizer>(path);
     e->chat = std::make_unique<qwen4::Chat>(*e->tok);
-    if (with_runner) throw std::runtime_error("Qwen4: the model itself is not ported yet");
+    if (with_runner) e->runner = std::make_unique<qwen4::Runner>(path);
     e->stop = {e->tok->special("<|im_end|>"), e->tok->special("<|endoftext|>")};
     return e;
   }

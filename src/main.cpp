@@ -22,6 +22,7 @@
 #include "tokenizer.h"
 #include "files.h"
 #include "engine.h"
+#include "qwen4/model.h"
 #include "frontends.h"
 #include "chat.h"
 
@@ -36,7 +37,8 @@ static double secs(clk::time_point a, clk::time_point b) {
 
 // Where the model is, first found of:
 //   -m PATH | $INKSPEED_MODEL ($INKSPEED_PACK) | the launcher itself, if built with the weights |
-//   ./inkling2-mini (what download_model.sh links) | inkling2-mini next to the program |
+//   ./inkling2-mini or ./qwen4-35b-a3b (what download_model.sh links) | the same next to the
+//   program |
 //   ~/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed (where MTPLX keeps it)
 // PATH is a model directory or a pack (a file made by tools/mkdist.py).
 static std::string find_model(const std::string& flag) {
@@ -54,6 +56,7 @@ static std::string find_model(const std::string& flag) {
   const char* launcher = std::getenv("INKSPEED_LAUNCHER");
   if (launcher) tries.push_back(launcher);
   tries.push_back("inkling2-mini");
+  tries.push_back("qwen4-35b-a3b");
   std::string prog = launcher ? launcher : "";
   if (prog.empty()) {
     uint32_t n = 0;
@@ -62,8 +65,10 @@ static std::string find_model(const std::string& flag) {
     if (_NSGetExecutablePath(prog.data(), &n) != 0) prog.clear();
     prog = prog.c_str();
   }
-  if (auto slash = prog.rfind('/'); slash != std::string::npos)
+  if (auto slash = prog.rfind('/'); slash != std::string::npos) {
     tries.push_back(prog.substr(0, slash) + "/inkling2-mini");
+    tries.push_back(prog.substr(0, slash) + "/qwen4-35b-a3b");
+  }
   const char* home = std::getenv("HOME");
   tries.push_back(std::string(home ? home : "") +
                   "/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed");
@@ -732,7 +737,8 @@ static const char* kUsage =
     "  inkspeed server [options]          OpenAI-compatible server (also: inkspeed-server)\n"
     "\n"
     "options:\n"
-    "  -m PATH          model directory or pack (default: ./inkling2-mini, see download_model.sh)\n"
+    "  -m PATH          model directory or pack (default: ./inkling2-mini, then ./qwen4-35b-a3b;\n"
+    "                   see download_model.sh)\n"
     "  --temp T         sampling temperature (default 1; 0 = greedy, the fastest)\n"
     "  --effort E       thinking effort (Inkling: none..max or 0..0.99, default 0.9;\n"
     "                   Qwen4: off low high xhigh, default high)\n"
@@ -848,7 +854,14 @@ int main(int argc, char** argv) {
           }
       return 0;
     }
-    if (cmd == "golden") return cmd_golden(pack, args.empty() ? "golden/golden.safetensors" : args[0]);
+    if (cmd == "golden") {
+      auto type = nlohmann::json::parse(inkling::ModelFiles::at(pack).text("config.json")).value("model_type", "");
+      if (type == "qwen4_moe") {
+        wire_memory();
+        return inkling::qwen4::golden(pack, args.empty() ? "golden/qwen4.safetensors" : args[0]);
+      }
+      return cmd_golden(pack, args.empty() ? "golden/golden.safetensors" : args[0]);
+    }
     if (cmd == "ebench") return cmd_ebench(pack, args.empty() ? 1 : std::stoi(args[0]));
     if (cmd == "checkspec") return cmd_checkspec(pack);
     if (cmd == "checkprefix") return cmd_checkprefix(pack);

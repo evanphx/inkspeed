@@ -12,3 +12,5 @@ dist/
 /inkling2-mini
 /models/
 /.venv-qwen4/
+/qwen4-35b-a3b
+/build-brew/
