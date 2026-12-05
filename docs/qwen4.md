@@ -6,7 +6,8 @@ picks the model from its `config.json`.
 ## Status
 
 Phases 1–4 are done: the model interface, the tokenizer and chat encoding, the reference port,
-and integration. Speed (phase 5) has not started.
+and integration. Speed (phase 5) is in progress: decode is pipelined and fused, and MTP
+speculation hasn't started.
 
 - **Tokenizer:** 11 of 11 test strings tokenize exactly as Hugging Face's tokenizer does.
 - **Chat encoding:** 6 of 6 conversations render token for token as the reference encoder
@@ -20,6 +21,7 @@ and integration. Speed (phase 5) has not started.
   - every row of a 4,247-token prompt and 32 decode steps at that context. Past the 2,048-token
     budget, the QSA indexer picks the attended blocks. That test uses mlx-lm's masked dense
     path (`tools/qwen4_golden.py --dense`); its fused sparse kernel rounds differently.
+- **The fused decode path is bit-exact as well** on MLX 0.32.4.
 - **Default build (MLX 0.32.2):** close but not exact against the reference: prompt argmax
   86.7%, mean KL 0.028; decode 93.8%, 0.024.
   - The cause is the `quantized_matmul` rounding change after 0.32.2 (see findings).
@@ -28,72 +30,38 @@ and integration. Speed (phase 5) has not started.
 - **Chat, `-p` and the server all work**, including streaming, tool calls and multi-turn cache
   reuse.
 
-| | inkspeed | mlx-lm (PR #2140) |
+| decode (M3 Ultra) | inkspeed | mlx-lm (PR #2140) |
 |---|---|---|
-| decode, short context | 45–52 tok/s | 62 tok/s |
+| short context | 78–79 tok/s | 62 tok/s |
+| 4.3K-token context | 63 tok/s (prompt read at 1,650 tok/s) | |
 | peak memory | about 20 GB + KV (the n-gram table stays on disk) | 31.5 GB |
 
-Decode isn't pipelined yet. The n-gram rows are read from disk on the CPU, so each token's id
-has to reach the CPU before the next step can be built.
+How decode got from 45–52 to 79 tok/s:
+- **Fused decode functions.** `mx::compile` runs the stream mixes (fused with the add-back of
+  the previous block's output), the DeltaNet and the MoE, each compiled once with the weights as
+  inputs and reused by every layer. That took 57 → 65 tok/s.
+  - Only decode-sized inputs (8 rows or fewer) are fused. Over thousands of rows, a fused
+    function became slow enough to trip macOS's GPU watchdog.
+  - On MLX 0.32.4 the fused path is still bit-exact with mlx-lm.
+- **Pipelined decode.** The n-gram lookup became an MLX op on the CPU stream (`NGramLookup`). The
+  next step is queued with the token still on the GPU; MLX runs the lookup (hash plus `pread` of
+  16 rows) once the token exists, while the GPU starts on layer 0. That took 65 → 73 tok/s, and
+  the GPU no longer waits for the CPU.
+- **Warm-up at load.** One decode step on a throwaway context, so the first answer doesn't pay
+  for compilation. Steady state is 78–79 tok/s.
+- **Prompts get one command buffer per layer**, for the same watchdog reason.
 
-## Sources
+Tried and dropped:
+- **Merging projections that share an input** (DeltaNet's four, attention's q/k/v/indexer, the
+  shared expert's three) into one quantized matrix. Slower (69 vs 73 tok/s), and not
+  bit-exact: MLX picks a different kernel at the merged widths, and the slices of the merged
+  output become copies.
 
-| what | where |
-|---|---|
-| weights we run | `mlx-community/Qwen4-35B-A3B-4bit-text`: 31.3 GB, 4-bit affine, group size 64 (the router and norms stay bf16); no MTP head, no vision |
-| MTP head (speculation) | only in `Qwen/Qwen4-35B-A3B` (bf16) and `-FP8`; we'd fetch just the `mtp.*` tensors and quantize them |
-| reference model (MLX) | mlx-lm `mlx_lm/models/qwen4_exp/` with PR #2140 (`checkpoint.py` maps the checkpoint), commit 7b35ab5 |
-| reference model (authoritative) | transformers `models/qwen4_moe/modeling_qwen4_moe.py` |
-| chat encoding | `encoding_qwen4.py` in the Qwen repo; ChatML |
-
-## The model, as the reference runs it
-
-- **Layers.** 40 layers, hidden size 2048. Every 4th layer (3, 7, … 39) is QSA attention; the
-  other 30 are Gated DeltaNet. Each layer is followed by an MoE.
-- **Hyper-connections.** The residual is 4 streams of 2048, so `h` is [B, T, 8192].
-  - Before each attention block and each MoE, a `GatedResidual` does the following:
-    1. RMS-norms each stream.
-    2. Runs a low-rank (256) down/up projection that produces per-channel sigmoid weights.
-    3. Takes the weighted mean over the streams as the block input.
-    4. Produces 4 "inject" gates (`2·sigmoid`) that scale the block output added back to each
-       stream.
-  - A final mixer, with no inject gates, merges the streams for `lm_head`.
-- **Gated DeltaNet.**
-  - Projections: `in_proj_qkv` (2048 → 8192), z (→ 4096), and a and b (→ 32).
-  - A depthwise causal convolution of size 4 over qkv, then SiLU.
-  - q and k: 16 heads × 128, repeated to 32. v: 32 heads × 128.
-  - q and k are L2-normalized with the 1/√d scale folded into q.
-  - Gates: `g = exp(-exp(A_log)·softplus(a + dt_bias))` and `β = sigmoid(b)`.
-  - The recurrence runs on state S [32, 128, 128] in f32: `S = g·S`, `δ = (v − S·k)·β`,
-    `S += δ⊗k`, `y = S·q`.
-  - Output: a gated RMSNorm with z (sigmoid), then `out_proj`.
-- **QSA attention.**
-  - `q_proj` gives q (16 heads × 256) and a sigmoid output gate. KV heads: 2.
-  - q and k are RMS-normed. RoPE covers the first 64 of the 256 dimensions, θ = 1e7.
-  - An **indexer** scores past 4-token blocks: an MQA with 4 heads × 128, keys mean-pooled per
-    block, and score `Σ_heads relu(q·k)`. Each query reads the top 512 blocks (2,048 tokens)
-    plus its own partial block.
-  - While the context fits in 2,048 tokens this is plain causal attention.
-- **MoE.**
-  - 256 experts with FFN width 512, top 8, plus 1 shared expert gated by `sigmoid(gate(x))`.
-  - The router takes the softmax over the top-8 logits only; its input is f32.
-- **PLE (n-gram embedding), layer 1 only** (the second layer).
-  - Hash: for each token, splitmix64-derived odd multipliers hash the bigram and trigram
-    (EOS-aware history). That gives 16 table rows: 8 heads × 2 n-gram sizes, from tables of
-    about 10M rows × 128.
-  - Mixing: `key_proj` and `value_proj` produce a per-stream sigmoid gate (signed √ of q·k).
-  - A dilated (3) depthwise convolution of size 4 follows.
-  - The table is 20.5B parameters, about 11.5 GB at 4 bits, but a token reads only 16 rows.
-- **Head.** `lm_head` (248,320 × 2048, 4-bit). There's no final norm, because the mixer
-  normalizes.
-
-## What carries over, what's new
-
-| | |
-|---|---|
-| reused as is | session (multi-turn reuse), CLI, server, files and packs, `download_model.sh` pattern, launcher / `make dist`, light dispatch, vendored MLX |
-| reused with changes | `Session` drives an interface (forward, commit/rollback, head, drafter) instead of Inkling's `Model`; the expert cache (`pread`) generalizes to the n-gram table and, in low-memory mode, to experts |
-| new | Qwen tokenizer (Qwen3.5 BPE), ChatML encoding with `<think>` and `<tool_call>`, the model above, DeltaNet state rollback, MTP drafter |
+Where a step goes now (`INKSPEED_TIMING`, `INKSPEED_GPUTIME=peek`, `INKSPEED_NODES`):
+- A decode step is about 4,350 MLX ops, of which 515 are quantized products.
+- Encoding them costs the CPU about 12 ms, and the GPU is busy about 12 ms. Both are per-op
+  overhead: reading the weights takes about 3 ms.
+- Fewer ops is the lever: custom kernels for the per-layer glue, as Inkling's fused path has.
 
 ## Phases
 
@@ -119,14 +87,9 @@ has to reach the CPU before the next step can be built.
 
 ## Next: speed
 
-1. **Pipelined decode.** Options: keep the n-gram table resident where memory allows (11.5 GB)
-   and hash on the GPU, or prefetch the rows for the guessed tokens. Either lets the next step be
-   queued before the current one finishes.
-2. **Graph and kernels.** Profile (`INKSPEED_GPUTIME`), then fuse the per-layer glue: the
-   hyper-connection mixers, router and norms. The DeltaNet step already uses mlx-lm's kernel.
-3. **MTP speculation.** Fetch the MTP head (below) and tape the DeltaNet state for rollback.
-4. **Long contexts.** Decode at 4K context runs at about 10–25 tok/s, because the attention mask
-   is rebuilt as a dense array every step. Gather the selected keys instead, as mlx-lm does.
+1. **MTP speculation.** Fetch the MTP head (below), and tape the DeltaNet state for rollback.
+2. **Fewer ops per step:** custom kernels for the stream mixes, router, norms and attention
+   glue, along the lines of Inkling's `src/fast.cpp`.
 
 ## Expectations
 

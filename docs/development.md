@@ -59,7 +59,7 @@ Environment knobs:
 
 | variable | effect |
 |---|---|
-| `INKSPEED_FAST=0` | use the bit-exact reference path for decode/verify too (default: fused path) |
+| `INKSPEED_FAST=0` | use the bit-exact reference path for decode/verify too (default: fused path); Qwen4: no `mx::compile` |
 | `INKSPEED_EXPERTS=wide\|panel\|mlx\|shared` | force an expert implementation (default: wide for 1 row, panel for 2-8) |
 | `INKSPEED_PANEL_GU=S,RPS,R,MC` / `_DN` | panel-product threadgroup layout (default 4,4,4,2) |
 | `INKSPEED_HEAD_MIN=n` | fused output head from n rows up (default 1; 9 = always MLX's) |
@@ -76,7 +76,9 @@ Environment knobs:
 | `INKSPEED_ASSUME_MEM_GB=N` | pretend the machine has N GB (to test the automatic low-memory choice) |
 | `INKSPEED_ROUTELOG=path` | write every visit's routed experts (for `bench/routesim.py`) |
 | `INKSPEED_CHUNK_PREFILL=N` | prefill in N-row pieces (1-8) of the fused path, as low-memory mode does (diagnostic) |
-| `INKSPEED_GOLDEN_ROWS=1` | `golden`: KL and argmax match for every prompt row |
+| `INKSPEED_GOLDEN_ROWS=1` | `golden`: KL and argmax match for every prompt row (Qwen4: by 512-row stretch) |
+| `INKSPEED_PREFILL=N` | Qwen4: prompt piece size (default 2048, as mlx-lm) |
+| `INKSPEED_NODES=1` | Qwen4: a decode step's ops by primitive (`profile` has it for Inkling) |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |

@@ -2,8 +2,8 @@
 
 A fast local runner for **Inkling 2 Mini** on Apple Silicon. It's a C++ port of
 [MTPLX](https://mtplx.com)'s model, built on MLX's C++ API, with its own Metal kernels for
-decode and speculative decoding. It also runs **Qwen4-35B-A3B** (a first port, bit-exact with
-mlx-lm, not yet tuned; see [docs/qwen4.md](docs/qwen4.md)). Inkling 2 Mini on an M3 Ultra:
+decode and speculative decoding. It also runs **Qwen4-35B-A3B**: bit-exact with mlx-lm and 27% faster
+(79 vs 62 tok/s), with speculation still to come; see [docs/qwen4.md](docs/qwen4.md). Inkling 2 Mini on an M3 Ultra:
 
 | engine | code tok/s | prose tok/s |
 |---|---|---|
