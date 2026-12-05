@@ -48,12 +48,14 @@ class InklingChat : public ChatFormat {
   std::string effort_help() const override { return "none minimal low medium high max, or 0..0.99"; }
   void check_effort(const std::string& e) const override { effort_text(e); }
   std::vector<int> render(const std::vector<ChatMessage>& messages, const std::string& effort,
-                          const nlohmann::json& tools) const override {
-    return render_chat(tok_, messages, effort, tools);
+                          const nlohmann::ordered_json& tools) const override {
+    // (the template sorts the tool schemas' keys)
+    return render_chat(tok_, messages, effort,
+                       tools.is_null() ? nlohmann::json() : nlohmann::json::parse(tools.dump()));
   }
   std::vector<int> user_turn(const std::vector<int>& context, const std::string& text,
                              const std::string& effort) const override;
-  std::unique_ptr<OutputParser> parser() const override {
+  std::unique_ptr<OutputParser> parser(const std::vector<int>&) const override {
     return std::make_unique<InklingParser>(tok_);
   }
 

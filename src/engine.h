@@ -26,7 +26,9 @@ struct ToolCall {
 struct ChatMessage {
   std::string role;  // system | user | assistant | tool
   std::string content, reasoning;
-  std::string name;  // tool: the function whose result this is
+  std::vector<std::string> content_parts;  // array-form content, one entry per text part
+  std::string name;          // tool: the function whose result this is
+  std::string tool_call_id;  // tool: the call it answers
   std::vector<ToolCall> tool_calls;
 };
 
@@ -53,15 +55,18 @@ class ChatFormat {
   virtual std::string no_thinking_effort() const = 0;  // --nothink
   virtual std::string effort_help() const = 0;         // the values effort takes
   virtual void check_effort(const std::string& effort) const = 0;  // throws if unknown
-  // A whole conversation (the server), ready for the model's answer. tools: OpenAI-style list.
+  // A whole conversation (the server), ready for the model's answer. tools: OpenAI-style list,
+  // in the client's key order.
   virtual std::vector<int> render(const std::vector<ChatMessage>& messages,
                                   const std::string& effort,
-                                  const nlohmann::json& tools = nullptr) const = 0;
+                                  const nlohmann::ordered_json& tools = nullptr) const = 0;
   // One user turn after `context` (the chat): what to append so the model answers it. `context`
   // may end mid-answer (an answer that was stopped); the turn closes it first.
   virtual std::vector<int> user_turn(const std::vector<int>& context, const std::string& text,
                                      const std::string& effort) const = 0;
-  virtual std::unique_ptr<OutputParser> parser() const = 0;
+  // A parser for the answer that follows `prompt` (where the prompt ends decides whether the
+  // answer starts inside thinking).
+  virtual std::unique_ptr<OutputParser> parser(const std::vector<int>& prompt) const = 0;
 };
 
 struct RunStats {
@@ -89,6 +94,7 @@ struct Engine {
 };
 
 // The model at `path` (a model directory or pack). depth: speculation depth where it applies.
-std::unique_ptr<Engine> load_engine(const std::string& path, int depth);
+// with_runner false: only the tokenizer and chat format (no weights loaded).
+std::unique_ptr<Engine> load_engine(const std::string& path, int depth, bool with_runner = true);
 
 }  // namespace inkling

@@ -24,4 +24,7 @@ struct ServerOptions {
 };
 int run_server(Engine& e, const ServerOptions& o);
 
+// OpenAI-style chat messages -> ChatMessage (throws on what isn't supported).
+std::vector<ChatMessage> parse_messages(const nlohmann::ordered_json& msgs);
+
 }  // namespace inkling

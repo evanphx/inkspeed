@@ -107,17 +107,38 @@ static std::string b64decode(const std::string& in) {
 
 Tokenizer::Tokenizer(const std::string& dir_s) {
   auto& files = ModelFiles::at(dir_s);
-  if (!files.exists("tiktoken/tokenizer.model")) throw std::runtime_error("missing tiktoken/tokenizer.model");
-  std::istringstream ranks(files.text("tiktoken/tokenizer.model"));
-  std::string tok;
-  int rank;
-  while (ranks >> tok >> rank) {
-    auto b = b64decode(tok);
+  auto add = [&](const std::string& b, int rank) {
     ranks_[b] = rank;
     if (rank >= static_cast<int>(bytes_.size())) bytes_.resize(rank + 1);
     bytes_[rank] = b;
-  }
+  };
   auto j = json::parse(files.text("tokenizer.json"));
+  if (files.exists("tiktoken/tokenizer.model")) {  // Inkling: tiktoken ranks
+    std::istringstream ranks(files.text("tiktoken/tokenizer.model"));
+    std::string tok;
+    int rank;
+    while (ranks >> tok >> rank) add(b64decode(tok), rank);
+  } else {
+    // Byte-level BPE (Qwen): tokenizer.json's vocab, whose strings spell bytes in GPT-2's
+    // byte-to-character map, and whose ids rank merges as tiktoken's do.
+    auto& model = j.at("model");
+    if (model.value("type", "") != "BPE") throw std::runtime_error("tokenizer.json: not a BPE model");
+    std::unordered_map<uint32_t, uint8_t> byte_of;  // GPT-2's bytes_to_unicode, inverted
+    for (int b = 0, n = 0; b < 256; ++b) {
+      bool printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      byte_of[printable ? b : 256 + n++] = static_cast<uint8_t>(b);
+    }
+    for (auto& [text, id] : model.at("vocab").items()) {
+      std::string b;
+      auto u = to_u16(text);  // (each character is one code point < 0x10000 here)
+      for (char16_t c : u) {
+        auto it = byte_of.find(c);
+        if (it == byte_of.end()) throw std::runtime_error("tokenizer.json: unexpected vocab character");
+        b.push_back(static_cast<char>(it->second));
+      }
+      add(b, id.get<int>());
+    }
+  }
   for (auto& t : j["added_tokens"]) {
     special_[t["content"].get<std::string>()] = t["id"].get<int>();
     id_to_special_[t["id"].get<int>()] = t["content"].get<std::string>();

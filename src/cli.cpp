@@ -41,7 +41,7 @@ struct Turn {
     auto turn = e.chat->user_turn(prompt, text, o.effort);
     prompt.insert(prompt.end(), turn.begin(), turn.end());
 
-    auto parser = e.chat->parser();
+    auto parser = e.chat->parser(prompt);
     // Thinking: dim on a terminal; in one-shot mode it goes to stderr so stdout is the answer.
     FILE* think_f = oneshot ? stderr : stdout;
     bool think_tty = oneshot ? tty_err : tty_out;

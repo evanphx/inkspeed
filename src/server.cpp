@@ -32,7 +32,9 @@
 
 namespace inkling {
 
-using json = nlohmann::json;
+// (ordered: tool schemas and arguments keep the client's key order, which some chat formats
+// render as is)
+using json = nlohmann::ordered_json;
 using ojson = nlohmann::ordered_json;
 
 namespace {
@@ -136,7 +138,9 @@ std::string content_text(const json& c) {
   return out;
 }
 
-std::vector<ChatMessage> parse_messages(const json& msgs) {
+}  // namespace
+
+std::vector<ChatMessage> parse_messages(const nlohmann::ordered_json& msgs) {
   if (!msgs.is_array() || msgs.empty()) throw HttpError(400, "messages must be a non-empty array");
   std::vector<ChatMessage> out;
   for (auto& m : msgs) {
@@ -146,6 +150,9 @@ std::vector<ChatMessage> parse_messages(const json& msgs) {
     if (c.role != "system" && c.role != "user" && c.role != "assistant" && c.role != "tool")
       throw HttpError(400, "unknown message role: " + c.role);
     c.content = content_text(m.contains("content") ? m["content"] : json());
+    if (m.contains("content") && m["content"].is_array())
+      for (auto& part : m["content"])
+        c.content_parts.push_back(part.is_string() ? part.get<std::string>() : part.value("text", ""));
     if (m.contains("reasoning_content") && m["reasoning_content"].is_string())
       c.reasoning = m["reasoning_content"];
     else if (m.contains("reasoning") && m["reasoning"].is_string())
@@ -166,6 +173,7 @@ std::vector<ChatMessage> parse_messages(const json& msgs) {
         c.tool_calls.push_back(t);
       }
     }
+    if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) c.tool_call_id = m["tool_call_id"];
     if (c.role == "tool" && c.name.empty() && m.contains("tool_call_id")) {
       std::string id = m["tool_call_id"];
       for (auto& prev : out)
@@ -176,6 +184,8 @@ std::vector<ChatMessage> parse_messages(const json& msgs) {
   }
   return out;
 }
+
+namespace {
 
 json tool_call_json(const ToolCall& tc, int index) {
   json j = {{"id", tc.id}, {"type", "function"},
@@ -272,7 +282,7 @@ class Server {
     auto prompt = e_.chat->render(messages, effort, tools);
     std::string id = "chatcmpl-" + std::to_string(++counter_);
     long created = static_cast<long>(time(nullptr));
-    auto parser = e_.chat->parser();
+    auto parser = e_.chat->parser(prompt);
     bool alive = true;
     int tool_index = 0;
 

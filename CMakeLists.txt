@@ -70,6 +70,7 @@ add_library(inkling STATIC
   src/session.cpp
   src/engine.cpp
   src/inkling_runner.cpp
+  src/qwen4/chat.cpp
   src/cli.cpp
   src/server.cpp
 )

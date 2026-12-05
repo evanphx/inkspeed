@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
@@ -852,6 +853,17 @@ int main(int argc, char** argv) {
     if (cmd == "checkspec") return cmd_checkspec(pack);
     if (cmd == "checkprefix") return cmd_checkprefix(pack);
     if (cmd == "checkrows") return cmd_checkrows(pack);
+    if (cmd == "render") {  // a conversation (JSON: messages, tools, effort) -> prompt token ids
+      std::ifstream f(args.at(0));
+      auto j = nlohmann::ordered_json::parse(f);
+      auto engine = inkling::load_engine(pack, 0, /*with_runner=*/false);
+      auto msgs = inkling::parse_messages(j.at("messages"));
+      std::string effort = j.value("effort", engine->chat->default_effort());
+      auto ids = engine->chat->render(msgs, effort, j.contains("tools") ? j["tools"] : nlohmann::ordered_json());
+      for (int id : ids) printf("%d ", id);
+      printf("\n");
+      return 0;
+    }
     if (cmd == "profile") return cmd_profile(pack, args.empty() ? 32 : std::stoi(args[0]),
                                                    args.size() > 1 ? std::stoi(args[1]) : 1);
     if (cmd == "tokenize") return cmd_tokenize(pack, args.empty() ? "--chat-haiku" : args[0]);
