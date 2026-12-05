@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a distributable inkspeed: one file that runs on an Apple Silicon Mac with nothing
-installed (the launcher plus inkspeed, MLX's libraries and its Metal kernels, ~205 MB). The MLX
-packed is the one the build linked (Homebrew's, or the venv's with -DINKSPEED_MLX=venv).
+installed: the launcher, inkspeed and MLX's Metal kernels (~200 MB). With the default vendored
+build MLX is inside inkspeed; with -DINKSPEED_MLX=brew or venv its libraries are packed too.
 
     make dist                     # dist/inkspeed; weights come from ./download_model.sh
     make dist-full                # dist/inkspeed-inkling2-mini: the weights inside too (~15.6 GB)
@@ -36,8 +36,11 @@ def run(*cmd):
 
 
 def linked_libmlx(exe):
-    """The libmlx.dylib the built inkspeed loads: (as named in the binary, resolved path)."""
-    name = next(l.split()[0] for l in run("otool", "-L", exe).splitlines()[1:] if "libmlx" in l)
+    """The libmlx.dylib the built inkspeed loads: (as named in the binary, resolved path), or
+    None when MLX is linked statically (the vendored build)."""
+    name = next((l.split()[0] for l in run("otool", "-L", exe).splitlines()[1:] if "libmlx" in l), None)
+    if name is None:
+        return None
     if not name.startswith("@rpath/"):
         return name, name  # Homebrew's: an absolute install name
     lines = run("otool", "-l", exe).splitlines()
@@ -54,7 +57,16 @@ def prepare_runtime(build, tmp):
     directory they are unpacked into (@rpath = @executable_path), and re-signed."""
     exe = os.path.join(tmp, "inkspeed")
     shutil.copy2(os.path.join(build, "inkspeed"), exe)
-    mlx_name, mlx_path = linked_libmlx(exe)
+    linked = linked_libmlx(exe)
+    if linked is None:  # static MLX: the binary and MLX's Metal kernels, which it finds beside itself
+        metallib = next((os.path.join(d, "mlx.metallib") for d, _, fs in os.walk(build)
+                         if "mlx.metallib" in fs), None)
+        if not metallib:
+            sys.exit(f"no mlx.metallib under {build}")
+        run("codesign", "-f", "-s", "-", exe)
+        files = {"runtime/inkspeed": exe, "runtime/mlx.metallib": metallib}
+        return files, runtime_hash(files)
+    mlx_name, mlx_path = linked
     lib = os.path.dirname(mlx_path)
     rpaths, lines = [], run("otool", "-l", exe).splitlines()
     for i, l in enumerate(lines):
@@ -79,12 +91,16 @@ def prepare_runtime(build, tmp):
     files["runtime/mlx.metallib"] = os.path.join(lib, "mlx.metallib")
     for f in (exe, files["runtime/libmlx.dylib"], files["runtime/libjaccl.dylib"]):
         run("codesign", "-f", "-s", "-", f)
+    return files, runtime_hash(files)
+
+
+def runtime_hash(files):
     h = hashlib.sha256()
     for name in sorted(files):
         with open(files[name], "rb") as f:
             while chunk := f.read(1 << 24):
                 h.update(chunk)
-    return files, h.hexdigest()[:16]
+    return h.hexdigest()[:16]
 
 
 def read_header(path):

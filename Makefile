@@ -1,15 +1,23 @@
 # Thin wrapper over CMake, ds4 style:
 #   make             build ./inkspeed (and the dist launcher)
-#   make dist        dist/inkspeed: one ~205 MB file that runs on any Apple Silicon Mac
+#   make dist        dist/inkspeed: one ~160 MB file that runs on any Apple Silicon Mac
 #   make dist-full   dist/inkspeed-inkling2-mini: the same with the weights inside (~15.6 GB)
 #   make check       golden + speculation rollback + continuation checks (needs the model)
 #
-# Building needs MLX's C++ library: brew install mlx nlohmann-json cmake
-# (make MLX=venv builds against the MLX 0.32.2 wheel in .venv instead: bit-exact with MTPLX.)
+# MLX is built here from the third_party/mlx submodule (pinned to 0.32.2, linked statically); the
+# first build takes a couple of minutes. Needs Xcode (with its Metal compiler) and
+# brew install cmake nlohmann-json.
+#   make MLX=brew    use Homebrew's MLX instead (brew install mlx): no Metal compiler needed
+#   make MLX=venv    use the MLX 0.32.2 wheel in .venv
+# (MLX= applies when build/ is first configured; `make clean` to switch.)
 .PHONY: all dist dist-full check clean
 
+MLX ?= vendored
+
 all:
-	@test -f build/CMakeCache.txt || cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINKSPEED_MLX=$(or $(MLX),brew)
+	@if [ "$(MLX)" = vendored ] && [ ! -f third_party/mlx/CMakeLists.txt ]; then \
+	  git submodule update --init --depth 1 third_party/mlx; fi
+	@test -f build/CMakeCache.txt || cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINKSPEED_MLX=$(MLX)
 	cmake --build build -j
 	@ln -sf build/inkspeed inkspeed
 	@ln -sf build/inkspeed inkspeed-server

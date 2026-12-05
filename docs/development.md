@@ -7,17 +7,35 @@ Commands and knobs for measuring and changing inkspeed.
 `make` configures and builds with CMake (`cmake -S . -B build && cmake --build build -j`), and
 links `./inkspeed` and `./inkspeed-server` to the build.
 
-MLX comes from Homebrew (`brew install mlx`). `make MLX=venv`, or `-DINKSPEED_MLX=venv`, builds
-against the MLX wheel in `.venv` instead. That wheel is pinned to MTPLX's version (0.32.2),
-which is what makes the reference path bit-exact with MTPLX:
+MLX is built from the `third_party/mlx` submodule as part of the same CMake build and linked
+statically. The submodule is pinned to v0.32.2, MTPLX's version, which keeps the reference path
+bit-exact with MTPLX and keeps the MLX internals that `src/dispatch.cpp` uses (device, command
+encoder, `CustomKernel` state) at a known version.
+- **First build:** about 2 minutes here (450 s of CPU). It needs Xcode's Metal compiler, and the
+  network the first time it configures: MLX's CMake fetches metal-cpp, json and fmt.
+- **Deployment target:** `CMAKE_OSX_DEPLOYMENT_TARGET` (default 14.0) applies to MLX and
+  inkspeed alike.
+- **Upgrading MLX:**
+  1. `git -C third_party/mlx fetch --depth 1 origin tag vX.Y.Z && git -C third_party/mlx checkout vX.Y.Z`
+  2. Rebuild and run `make check`.
+  3. Commit the submodule.
+- **MLX's installed static CMake package** names a `jaccl::jaccl` target it never exports, which
+  is one reason MLX is built in-tree rather than installed and found.
 
-```sh
-uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2
-```
+Other sources, chosen when `build/` is first configured:
+- **`make MLX=brew`** (`-DINKSPEED_MLX=brew`) uses Homebrew's MLX (`brew install mlx`).
+- **`make MLX=venv`** uses the MLX 0.32.2 wheel in `.venv`:
 
-The code builds against both versions. MLX 0.32.4 added an argument to `gather_qmm`, and
+  ```sh
+  uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2
+  ```
+
+The code builds against 0.32.2 and 0.32.4. 0.32.4 added an argument to `gather_qmm`, and
 `gather_qmm_nvfp4` (`src/weights.h`) picks whichever signature it finds. `make dist` packs
-whichever MLX the build linked, and rewrites Homebrew's absolute library paths to `@rpath`.
+whatever the build linked:
+- **The static build:** the binary and `mlx.metallib`. MLX finds the metallib next to the binary.
+- **The library builds:** MLX's libraries are packed too, with Homebrew's absolute library paths
+  rewritten to `@rpath`.
 
 The build uses Xcode's macOS SDK. Some Command Line Tools releases ship a macOS SDK newer than
 their own linker, which then fails with `tapi error: unknown architecture arm64e.x1`. Pass

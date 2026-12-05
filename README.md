@@ -17,13 +17,20 @@ on its own: about 40 tok/s in an 8 GB footprint.
 
 ## Use it
 
-You need an Apple Silicon Mac, Xcode, and about 16 GB of disk for the weights.
+You need an Apple Silicon Mac with macOS 14 or later, Xcode, and about 16 GB of disk for the
+weights.
 
 ```sh
-brew install mlx nlohmann-json cmake
-make                  # builds ./inkspeed and ./inkspeed-server
+git clone --recursive https://github.com/evanphx/inkspeed.git && cd inkspeed
+brew install cmake nlohmann-json
+make                  # builds MLX (third_party/mlx, a few minutes the first time) and inkspeed
 ./download_model.sh   # 15.7 GB from Hugging Face (checksummed, resumable); links ./inkling2-mini
 ```
+
+MLX is built from source at the version MTPLX uses and linked into the binary. To use
+Homebrew's MLX instead, run `brew install mlx` and then `make MLX=brew`. That route needs no
+Metal compiler and builds in seconds, but Homebrew's newer MLX rounds a little differently (see
+"Correctness" below).
 
 | | |
 |---|---|
@@ -51,7 +58,7 @@ The server runs one request at a time and has no authentication. A follow-up req
 extends the previous conversation reuses its cache, provided the client sends `reasoning_content`
 back. `stop` sequences and images aren't supported.
 
-`make dist` builds a single 0.21 GB `inkspeed` that runs on other Macs with nothing installed;
+`make dist` builds a single 0.16 GB `inkspeed` that runs on other Macs with nothing installed;
 see [docs/distributing.md](docs/distributing.md).
 
 ## Evaluate it
@@ -63,20 +70,16 @@ numerics, so compare runs of the same build. For a breakdown of where the time g
 [docs/performance.md](docs/performance.md).
 
 **Correctness.** `make check` runs three checks:
-- **`golden`** compares against MTPLX's own Python model on the same prompt. The reference data
-  is not in the repo. Make it once with
-  `~/.local/share/uv/tools/mtplx/bin/python -I tools/golden.py`, which needs MTPLX installed.
-  How closely inkspeed matches depends on the MLX version:
-  - **MLX 0.32.2, MTPLX's version.** Build with `make MLX=venv` after
-    `uv venv .venv && uv pip install --python .venv/bin/python mlx==0.32.2`.
-    - With `INKSPEED_FAST=0` (the reference path), prefill logits, decode logits and the
-      drafter's features match bit for bit (max |diff| 0).
-    - The default fused path matches argmax 100% with a mean KL of 6.7e-3.
-  - **MLX 0.32.4, Homebrew's.** Its `quantized_matmul` rounds bf16 inputs differently at 1 row
-    and at 17 or more rows, by one bf16 step, so nothing is bit-exact.
-    - Prompts match argmax 82.6% with a mean KL of 0.16.
-    - Decode matches argmax 97% with a mean KL of 1.1e-2.
-    - Any rounding change of this size moves the comparison by about this much. Speed is the same.
+- **`golden`** compares against MTPLX's own Python model on the same prompt.
+  - With `INKSPEED_FAST=0` (the reference path), prefill logits, decode logits and the drafter's
+    features match bit for bit (max |diff| 0).
+  - The default fused path matches argmax 100% with a mean KL of 6.7e-3.
+  - These hold for the default build, which uses MLX 0.32.2 as MTPLX does. Homebrew's MLX 0.32.4
+    (`make MLX=brew`) rounds `quantized_matmul` differently by one bf16 step. Prompts then match
+    argmax 82.6% (mean KL 0.16), the expected effect of a rounding change in this model (see
+    [findings](docs/findings.md)).
+  - The reference data is not in the repo. Make it once with
+    `~/.local/share/uv/tools/mtplx/bin/python -I tools/golden.py`, which needs MTPLX installed.
 - **`checkspec`** checks speculation's rollback: verify 4 rows, keep k, then continue. This must
   equal running only k rows, and its "rollback exactness" lines must read max |d| = 0. Its
   "kept 4/4 … argmax DIFFERENT" line is a known bf16 near-tie, not a failure.

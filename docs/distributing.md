@@ -1,10 +1,10 @@
 # Distributing inkspeed
 
-`make dist` writes `dist/inkspeed`, a single 0.21 GB file that runs on any Apple Silicon Mac with
+`make dist` writes `dist/inkspeed`, a single 0.16 GB file that runs on any Apple Silicon Mac with
 nothing installed. It holds:
 - a small launcher (`src/stub.cpp`);
-- inkspeed;
-- MLX's two libraries and its Metal kernels.
+- inkspeed, with MLX linked in;
+- MLX's Metal kernels (`mlx.metallib`).
 
 On first run the launcher unpacks these into `~/Library/Caches/inkspeed/<hash>` and runs inkspeed
 from there. Ship it next to `download_model.sh`. Make a link named `inkspeed-server` to it for
