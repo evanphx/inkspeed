@@ -9,7 +9,6 @@
 #include <fstream>
 #include <sstream>
 
-#include "chat.h"
 #include "frontends.h"
 
 namespace inkling {
@@ -21,7 +20,7 @@ static const char* kHelp =
     "  /help              this list\n"
     "  /read FILE [text]  send a file's contents (with an optional question)\n"
     "  /reset             start a new conversation\n"
-    "  /effort E          thinking effort: none minimal low medium high max, or 0..0.99\n"
+    "  /effort E          thinking effort (the values depend on the model)\n"
     "  /temp T            sampling temperature (0 = greedy, fastest)\n"
     "  /thinking          show or hide the model's thinking\n"
     "  /ctx               tokens in context\n"
@@ -38,16 +37,11 @@ struct Turn {
 
   // Run one user message; returns false on a fatal error.
   void run(const std::string& text, bool oneshot) {
-    auto& tok = e.tok;
     std::vector<int> prompt = s.context();
-    if (!prompt.empty() && prompt.back() != e.eos) {  // the last answer was cut off: close it
-      prompt.push_back(tok.special("<|end_message|>"));
-      prompt.push_back(e.eos);
-    }
-    auto turn = render_user_turn(tok, text, prompt.empty(), o.effort);
+    auto turn = e.chat->user_turn(prompt, text, o.effort);
     prompt.insert(prompt.end(), turn.begin(), turn.end());
 
-    OutputParser parser(tok);
+    auto parser = e.chat->parser();
     // Thinking: dim on a terminal; in one-shot mode it goes to stderr so stdout is the answer.
     FILE* think_f = oneshot ? stderr : stdout;
     bool think_tty = oneshot ? tty_err : tty_out;
@@ -84,10 +78,10 @@ struct Turn {
     sa.sa_handler = on_sigint;
     sigaction(SIGINT, &sa, &old);
     auto st = s.generate(prompt, o.max_new, o.temp, [&](int id) {
-      for (auto& ev : parser.push(id)) show(ev);
+      for (auto& ev : parser->push(id)) show(ev);
       return !g_interrupt.load();
     });
-    for (auto& ev : parser.finish()) show(ev);
+    for (auto& ev : parser->finish()) show(ev);
     sigaction(SIGINT, &old, nullptr);
     if (shown == OutputParser::Thinking && think_tty) fputs("\033[0m", think_f);
     fputs("\n", stdout);
@@ -139,7 +133,7 @@ int run_chat(Engine& e, ChatOptions o) {
           s.reset();
           fputs("[new conversation]\n", stderr);
         } else if (cmd == "/effort") {
-          effort_text(arg);  // (validates)
+          e.chat->check_effort(arg);
           o.effort = arg;
           fprintf(stderr, "[thinking effort %s from the next conversation]\n", arg.c_str());
         } else if (cmd == "/temp") {

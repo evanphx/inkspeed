@@ -20,6 +20,7 @@
 #include "gputime.h"
 #include "tokenizer.h"
 #include "files.h"
+#include "engine.h"
 #include "frontends.h"
 #include "chat.h"
 
@@ -732,8 +733,9 @@ static const char* kUsage =
     "options:\n"
     "  -m PATH          model directory or pack (default: ./inkling2-mini, see download_model.sh)\n"
     "  --temp T         sampling temperature (default 1; 0 = greedy, the fastest)\n"
-    "  --effort E       thinking effort: none minimal low medium high max, or 0..0.99 (default 0.9)\n"
-    "  --nothink        thinking effort 0\n"
+    "  --effort E       thinking effort (Inkling: none..max or 0..0.99, default 0.9;\n"
+    "                   Qwen4: off low high xhigh, default high)\n"
+    "  --nothink        no thinking\n"
     "  --hide-thinking  don't print the model's thinking\n"
     "  -n N             most tokens per answer (default 32768)\n"
     "  -d N             speculation depth (default 3)\n"
@@ -776,6 +778,7 @@ int main(int argc, char** argv) {
     if (cmd == "chat" || cmd == "server") {
       inkling::ChatOptions co;
       inkling::ServerOptions so;
+      bool nothink = false;
       for (size_t i = 0; i < args.size(); ++i) {
         auto& a = args[i];
         bool more = i + 1 < args.size();
@@ -783,7 +786,7 @@ int main(int argc, char** argv) {
         else if (a == "-n" && more) co.max_new = so.default_max_tokens = std::stoi(args[++i]);
         else if (a == "--temp" && more) co.temp = std::stof(args[++i]);
         else if (a == "--effort" && more) co.effort = args[++i];
-        else if (a == "--nothink") co.effort = "0";
+        else if (a == "--nothink") nothink = true;
         else if (a == "--hide-thinking") co.show_thinking = false;
         else if (cmd == "server" && a == "--host" && more) so.host = args[++i];
         else if (cmd == "server" && a == "--port" && more) so.port = std::stoi(args[++i]);
@@ -792,14 +795,23 @@ int main(int argc, char** argv) {
           return 2;
         }
       }
-      inkling::effort_text(co.effort);  // (validates)
       wire_memory();
       auto t0 = clk::now();
-      inkling::Engine engine(pack, depth);
-      fprintf(stderr, "[inkspeed] %s loaded in %.1fs | %.1f GB\n", pack.c_str(), secs(t0, clk::now()),
-              mx::get_active_memory() / 1e9);
-      if (cmd == "server") return inkling::run_server(engine, so);
-      return inkling::run_chat(engine, co);
+      auto engine = inkling::load_engine(pack, depth);
+      auto& fmt = *engine->chat;
+      if (nothink) co.effort = fmt.no_thinking_effort();
+      if (co.effort.empty()) co.effort = fmt.default_effort();
+      try {
+        fmt.check_effort(co.effort);
+      } catch (const std::exception& ex) {
+        fprintf(stderr, "inkspeed: %s (effort: %s)\n", ex.what(), fmt.effort_help().c_str());
+        return 2;
+      }
+      if (so.model_name.empty()) so.model_name = engine->name;
+      fprintf(stderr, "[inkspeed] %s (%s) loaded in %.1fs | %.1f GB\n", engine->name.c_str(),
+              pack.c_str(), secs(t0, clk::now()), mx::get_active_memory() / 1e9);
+      if (cmd == "server") return inkling::run_server(*engine, so);
+      return inkling::run_chat(*engine, co);
     }
     if (cmd == "mmatest") {  // fast_qmm_mma vs MLX quantized_matmul: error and GPU time
       for (int bits : {8})

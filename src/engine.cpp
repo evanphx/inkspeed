@@ -1,0 +1,28 @@
+#include "engine.h"
+
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
+
+#include "chat.h"
+#include "files.h"
+#include "inkling_runner.h"
+
+namespace inkling {
+
+std::unique_ptr<Engine> load_engine(const std::string& path, int depth) {
+  auto config = nlohmann::json::parse(ModelFiles::at(path).text("config.json"));
+  std::string type = config.value("model_type", "");
+  auto e = std::make_unique<Engine>();
+  if (type == "inkling2_loop") {
+    e->name = "inkling-2-mini";
+    e->tok = std::make_unique<Tokenizer>(path);
+    e->chat = std::make_unique<InklingChat>(*e->tok);
+    e->runner = std::make_unique<InklingRunner>(path, depth);
+    e->stop = {e->tok->special("<|content_model_end_sampling|>")};
+    return e;
+  }
+  throw std::runtime_error(path + ": model type \"" + type + "\" is not supported");
+}
+
+}  // namespace inkling

@@ -68,6 +68,8 @@ add_library(inkling STATIC
   src/files.cpp
   src/chat.cpp
   src/session.cpp
+  src/engine.cpp
+  src/inkling_runner.cpp
   src/cli.cpp
   src/server.cpp
 )

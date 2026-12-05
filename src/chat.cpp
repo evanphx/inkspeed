@@ -137,7 +137,20 @@ std::vector<int> render_user_turn(const Tokenizer& tok, const std::string& text,
   return o.ids;
 }
 
-OutputParser::OutputParser(const Tokenizer& tok) : tok_(tok) {
+std::vector<int> InklingChat::user_turn(const std::vector<int>& context, const std::string& text,
+                                        const std::string& effort) const {
+  std::vector<int> out;
+  int end_sampling = tok_.special("<|content_model_end_sampling|>");
+  if (!context.empty() && context.back() != end_sampling) {  // the last answer was cut off
+    out.push_back(tok_.special("<|end_message|>"));
+    out.push_back(end_sampling);
+  }
+  auto turn = render_user_turn(tok_, text, context.empty(), effort);
+  out.insert(out.end(), turn.begin(), turn.end());
+  return out;
+}
+
+InklingParser::InklingParser(const Tokenizer& tok) : tok_(tok) {
   t_model = tok.special("<|message_model|>");
   t_think = tok.special("<|content_thinking|>");
   t_text = tok.special("<|content_text|>");
@@ -146,7 +159,7 @@ OutputParser::OutputParser(const Tokenizer& tok) : tok_(tok) {
 }
 
 // Hand out buf_ up to its last complete UTF-8 character (all: everything).
-void OutputParser::flush(std::vector<Event>& out, bool all) {
+void InklingParser::flush(std::vector<Event>& out, bool all) {
   if (buf_.empty() || (state_ != InThinking && state_ != InText)) return;
   size_t n = buf_.size();
   if (!all) {
@@ -166,7 +179,7 @@ void OutputParser::flush(std::vector<Event>& out, bool all) {
   out.push_back({thinking ? Thinking : Text, piece, {}});
 }
 
-std::vector<OutputParser::Event> OutputParser::push(int id) {
+std::vector<OutputParser::Event> InklingParser::push(int id) {
   std::vector<Event> out;
   auto end_part = [&] {
     flush(out, true);
@@ -226,7 +239,7 @@ std::vector<OutputParser::Event> OutputParser::push(int id) {
   return out;
 }
 
-std::vector<OutputParser::Event> OutputParser::finish() {
+std::vector<OutputParser::Event> InklingParser::finish() {
   std::vector<Event> out;
   flush(out, true);
   if (state_ == InTool && !tool_json_.empty()) {  // cut off mid-call: report what there is

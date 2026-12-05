@@ -28,7 +28,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include "chat.h"
 #include "frontends.h"
 
 namespace inkling {
@@ -248,13 +247,13 @@ class Server {
 
   void chat(int fd, const json& body) {
     auto messages = parse_messages(body.value("messages", json()));
-    std::string effort = "0.9";
+    std::string effort = e_.chat->default_effort();
     if (body.contains("reasoning_effort") && !body["reasoning_effort"].is_null()) {
       auto& re = body["reasoning_effort"];
       effort = re.is_string() ? re.get<std::string>() : re.dump();
     }
     try {
-      effort_text(effort);
+      e_.chat->check_effort(effort);
     } catch (const std::exception& ex) {
       throw HttpError(400, ex.what());
     }
@@ -270,10 +269,10 @@ class Server {
     json tools = body.contains("tools") ? body["tools"] : json();
     if (body.value("n", 1) != 1) throw HttpError(400, "n must be 1");
 
-    auto prompt = render_chat(e_.tok, messages, effort, tools);
+    auto prompt = e_.chat->render(messages, effort, tools);
     std::string id = "chatcmpl-" + std::to_string(++counter_);
     long created = static_cast<long>(time(nullptr));
-    OutputParser parser(e_.tok);
+    auto parser = e_.chat->parser();
     bool alive = true;
     int tool_index = 0;
 
@@ -297,11 +296,11 @@ class Server {
       chunk({{"role", "assistant"}, {"content", ""}}, nullptr);
     }
     auto st = session_.generate(prompt, max_new, temp, [&](int tokid) {
-      send_events(parser.push(tokid));
+      send_events(parser->push(tokid));
       return alive;
     });
-    send_events(parser.finish());
-    auto msg = parser.message();
+    send_events(parser->finish());
+    auto msg = parser->message();
     std::string finish = st.finish == "length" ? "length"
                          : !msg.tool_calls.empty() ? "tool_calls" : "stop";
     int completion = st.new_tokens;
