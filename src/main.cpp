@@ -123,6 +123,14 @@ static int cmd_golden(const std::string& pack, const std::string& path) {
     auto kl = mx::sum(mx::multiply(mx::exp(pr), mx::subtract(pr, pg)), -1);
     printf("%-22s max|d|=%.4f mean|d|=%.5f argmax agree=%.1f%% KL mean=%.2e max=%.2e\n", what,
            max_abs, mean_abs, 100 * agree, mx::mean(kl).item<float>(), mx::max(kl).item<float>());
+    if (std::getenv("INKSPEED_GOLDEN_ROWS")) {  // per-row KL and argmax match
+      auto ok = mx::equal(mx::argmax(got, -1), mx::argmax(ref, -1));
+      mx::eval(kl, ok);
+      printf("  rows:");
+      for (int i = 0; i < kl.shape(0); ++i)
+        printf(" %d:%.0e%s", i, kl.data<float>()[i], ok.data<bool>()[i] ? "" : "*");
+      printf("\n");
+    }
     return agree;
   };
 
@@ -505,6 +513,38 @@ static int cmd_checkprefix(const std::string& pack) {
   return bad ? 1 : 0;
 }
 
+// The fused path at W rows per forward vs. 1 row (plain decode) over the same prompt, per row.
+static int cmd_checkrows(const std::string& pack) {
+  Tokenizer tok(pack);
+  Model m = load_model(pack);
+  auto ids = tok.chat_prompt("Write a haiku about the sea.");
+  int T = ids.size();
+  auto run = [&](int W) {
+    auto cache = m.make_cache();
+    std::vector<mx::array> rows;
+    for (int a = 0; a < T; a += W) {
+      int b = std::min(T, a + W);
+      auto h = m.forward(mx::array(ids.data() + a, {1, b - a}, mx::int32), cache).hidden;
+      auto l = mx::squeeze(m.head(h), 0);
+      mx::eval(l);
+      rows.push_back(l);
+    }
+    return mx::concatenate(rows, 0);
+  };
+  auto lsm = [](const mx::array& l) { return mx::subtract(l, mx::logsumexp(l, -1, true)); };
+  auto ref = lsm(run(1));
+  for (int W : {2, 3, 4, 8}) {
+    auto got = lsm(run(W));
+    auto kl = mx::sum(mx::multiply(mx::exp(ref), mx::subtract(ref, got)), -1);
+    auto ok = mx::equal(mx::argmax(ref, -1), mx::argmax(got, -1));
+    mx::eval(kl, ok);
+    printf("W=%d KL mean %.2e max %.2e |", W, mx::mean(kl).item<float>(), mx::max(kl).item<float>());
+    for (int i = 0; i < T; ++i) printf(" %.0e%s", kl.data<float>()[i], ok.data<bool>()[i] ? "" : "*");
+    printf("\n");
+  }
+  return 0;
+}
+
 // Rollback check: [verify 4 rows taped -> commit 2 -> step 1] must equal [step, step, step].
 static int cmd_checkspec(const std::string& pack) {
   Tokenizer tok(pack);
@@ -799,6 +839,7 @@ int main(int argc, char** argv) {
     if (cmd == "ebench") return cmd_ebench(pack, args.empty() ? 1 : std::stoi(args[0]));
     if (cmd == "checkspec") return cmd_checkspec(pack);
     if (cmd == "checkprefix") return cmd_checkprefix(pack);
+    if (cmd == "checkrows") return cmd_checkrows(pack);
     if (cmd == "profile") return cmd_profile(pack, args.empty() ? 32 : std::stoi(args[0]),
                                                    args.size() > 1 ? std::stoi(args[1]) : 1);
     if (cmd == "tokenize") return cmd_tokenize(pack, args.empty() ? "--chat-haiku" : args[0]);

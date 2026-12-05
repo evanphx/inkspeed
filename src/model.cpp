@@ -611,13 +611,16 @@ static bool fast_enabled() {
 
 ForwardOut Model::forward(const mx::array& ids, Cache& cache, bool capture, bool tape) const {
   if (cache.size() != visits_.size()) throw std::runtime_error("cache/visit mismatch");
-  static bool chunk = std::getenv("INKSPEED_CHUNK_PREFILL") != nullptr;  // (diagnostic)
+  // (diagnostic) INKSPEED_CHUNK_PREFILL=N: prompts in N-row pieces (1-8) of the fused path
+  static const char* chunk_env = std::getenv("INKSPEED_CHUNK_PREFILL");
+  static bool chunk = chunk_env != nullptr;
   if (experts_ || (chunk && fast_enabled())) {
     // Low-memory mode: only the fused path serves experts from the cache, so prompts run as
     // 8-row pieces of it (the reference path would read every expert).
     if (!fast_enabled()) throw std::runtime_error("low-memory mode needs the fused path (INKSPEED_FAST)");
     // a piece of R rows routes to at most 8R distinct experts a layer, which must fit the slots
     int T = ids.shape(1), R = experts_ ? std::clamp(experts_->slots() / 8, 1, 8) : 8;
+    if (!experts_) R = std::clamp(std::atoi(chunk_env), 1, 8);
     if (T > R) {
       if (tape) throw std::runtime_error("low-memory mode: taped forward over the slot limit");
       std::vector<mx::array> hs;

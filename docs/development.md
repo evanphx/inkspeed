@@ -32,6 +32,7 @@ their own linker, which then fails with `tapi error: unknown architecture arm64e
 | `inkspeed golden [golden/golden.safetensors]` | compare against MTPLX's Python model (see `tools/golden.py`) |
 | `inkspeed checkspec` | verify-then-rollback correctness checks |
 | `inkspeed checkprefix` | a prompt prefilled whole vs. in pieces on one cache (what multi-turn chat relies on) |
+| `inkspeed checkrows` | the fused path at 2, 3, 4 and 8 rows a forward vs. 1 row, per prompt row |
 | `inkspeed profile [steps] [width]` | graph-build and eval time per forward (after warm-up); width > 1 feeds distinct text rows like a real verify |
 | `inkspeed ebench [width]` | the expert block alone over 48 visits with real weights (wide vs MLX) |
 | `inkspeed tokenize "text"` | tokenizer check (default: the golden chat prompt) |
@@ -56,7 +57,8 @@ Environment knobs:
 | `INKSPEED_LOWMEM=1\|0`, `INKSPEED_EXPERT_SLOTS=N` | **low-memory mode**: on by itself on small machines ([low-memory mode](low-memory.md)); force it on (48 experts a layer) or off, or pick N |
 | `INKSPEED_ASSUME_MEM_GB=N` | pretend the machine has N GB (to test the automatic low-memory choice) |
 | `INKSPEED_ROUTELOG=path` | write every visit's routed experts (for `bench/routesim.py`) |
-| `INKSPEED_CHUNK_PREFILL=1` | prefill in 8-row pieces of the fused path, as low-memory mode does (diagnostic) |
+| `INKSPEED_CHUNK_PREFILL=N` | prefill in N-row pieces (1-8) of the fused path, as low-memory mode does (diagnostic) |
+| `INKSPEED_GOLDEN_ROWS=1` | `golden`: KL and argmax match for every prompt row |
 | `INKSPEED_PHASES=1` | CPU phases of a speculation round (graph build, encode, wait) |
 | `INKSPEED_NODES=1` | `profile`: count the step graph's nodes by primitive |
 | `INKSPEED_ATTN_CHUNK`, `INKSPEED_ATTN_MAXS` | attention keys per split (32) and max splits (64) |

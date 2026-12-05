@@ -208,6 +208,32 @@ Sharing each x fragment across 2-8 column tiles made it slower, not faster. So i
 traffic: at 4 bits a step carries only 256 bytes of weights per simdgroup against 8 MMAs and
 their loads. The matrix units pay off where they replace bf16 reads, not against 4-bit matvecs.
 
+## One row vs. several: a rounding split, and why it shows
+
+Prompts run through the fused path (`INKSPEED_CHUNK_PREFILL`, and low-memory mode) matched
+MTPLX worse than the other paths:
+
+| path | argmax match | mean KL |
+|---|---|---|
+| reference path | 100% | 0 |
+| fused path, 1-row pieces | 91% | 0.14 |
+| fused path, 2- to 8-row pieces | 74% | 0.44 |
+
+The result was the same at every width from 2 to 8, and the wrong rows were the same ones each
+time. `checkrows` shows that 2-, 3-, 4- and 8-row forwards agree with each other almost exactly
+and differ from 1-row forwards. With `INKSPEED_QMV=1` that difference is 0. So the only
+difference is the attention projections: one row runs through our 4-bit product, several rows
+through MLX's `quantized_matmul`. The two add up in a different order.
+
+That one-ulp differences grow to KL 1-5 at a few prompt rows is a property of the model. Its
+expert inputs are rounded to FP4, which is a step function. A value nudged across a rounding
+boundary jumps a whole FP4 step, and that difference carries through 48 visits.
+
+It shows only where the next token is uncertain. In the template's system line, rows 3-8 and
+16 are affected, while confident rows match to 1e-9. MLX 0.32.4's `quantized_matmul` rounding
+change gives the same picture on the reference path. In speculation, a 4-row verify agrees with
+single steps to KL ~3e-3. Neither path is wrong; they round differently.
+
 ## What to try next
 
 - **Long contexts.** Every number in these docs is for short prompts. With a 6,500-token prompt, prefill

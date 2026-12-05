@@ -37,7 +37,9 @@ Measured (same prompts, depth 3):
 | `speculate -d 3` code / prose | 133 / 107 | 45 / 36 |
 
 Decode output is identical to normal mode given the same (chunked) prefill. Prompts differ
-only because they go through the fused path instead of the reference one.
+only because they go through the fused path instead of the reference one, which rounds
+differently. Against MTPLX that shows at a few uncertain prompt rows; see "One row vs. several"
+in [findings](findings.md).
 
 The cost per step is ~48 syncs (the CPU must see each visit's routing) plus the expert loads:
 ~250 MB a token at 86-82% hits, which came from the OS file cache here (18-29 GB/s). On a
