@@ -7,6 +7,7 @@
 //
 // See docs/qwen4.md.
 #pragma once
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,7 +44,7 @@ struct LayerState {
   std::optional<mx::array> idx_raw, idx_keys;  // indexer: raw keys [1,T,128], block keys [1,nb,128]
   int offset = 0;                              // tokens seen
   std::optional<mx::array> ple_conv;           // PLE: conv tail [1,9,8192]
-  std::vector<int> ple_prev;                   // PLE: the last ngram-1 token ids
+  std::optional<mx::array> ple_prev;           // PLE: the last ngram-1 token ids [ngram-1]
 };
 
 class NGramTable;
@@ -53,7 +54,9 @@ class Model {
   explicit Model(const std::string& path);
   ~Model();
   std::vector<LayerState> make_state() const;
-  mx::array forward(const std::vector<int>& ids, std::vector<LayerState>& st) const;  // logits [1,T,V]
+  // logits [1,T,V] for the token ids [T] (int32; may still be computing on the GPU)
+  mx::array forward(const mx::array& ids, std::vector<LayerState>& st) const;
+  mx::array forward(const std::vector<int>& ids, std::vector<LayerState>& st) const;
   const Config& config() const { return cfg_; }
 
   struct QLinear {
@@ -65,15 +68,22 @@ class Model {
   struct Layer;
   mx::array get(const std::string& name) const;
   QLinear qlinear(const std::string& prefix) const;
-  mx::array gated_residual(const std::string& p, const mx::array& h, mx::array* inject) const;
+  using Fn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
+  std::vector<mx::array> run_fn(const std::string& key, const Fn& f,
+                                const std::vector<mx::array>& in) const;
+  std::vector<mx::array> mix_weights(const std::string& p) const;
+  std::vector<mx::array> mix(const std::string& p, const mx::array& h) const;
+  std::vector<mx::array> inject_mix(const std::string& p, const mx::array& h, const mx::array& x,
+                                    const mx::array& inject, bool final) const;
   mx::array deltanet(int l, const mx::array& x, LayerState& st) const;
   mx::array attention(int l, const mx::array& x, LayerState& st) const;
   mx::array moe(int l, const mx::array& x) const;
-  mx::array ple(int l, const mx::array& h, const std::vector<int>& ids, LayerState& st) const;
+  mx::array ple(int l, const mx::array& h, const mx::array& ids, LayerState& st) const;
 
   Config cfg_;
   std::unordered_map<std::string, mx::array> w_;
   std::unique_ptr<NGramTable> ngram_;
+  mutable std::unordered_map<std::string, Fn> compiled_;
 };
 
 class Runner : public inkling::Runner {
