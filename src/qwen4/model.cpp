@@ -424,11 +424,13 @@ static bool fast_path() {
   return on;
 }
 
-// f, compiled once under `key` (the fast path), or as it is (INKSPEED_FAST=0: exactly mlx-lm's
-// numbers; compilation fuses element-wise chains, which rounds differently).
+// f, compiled once under `key` (the fast path), or as it is (prompts, and INKSPEED_FAST=0: exactly
+// mlx-lm's numbers; compilation fuses element-wise chains, which rounds differently).
 std::vector<mx::array> Model::run_fn(const std::string& key, const Fn& f,
                                      const std::vector<mx::array>& in) const {
-  if (!fast_path()) return f(in);
+  // Only decode-sized inputs: fusion cuts per-op overhead, which is what limits decode; prompts
+  // are GPU-bound, and some fused functions get very slow over thousands of rows.
+  if (!fast_path() || in[0].shape(1) > 8) return f(in);
   auto it = compiled_.find(key);
   if (it == compiled_.end()) it = compiled_.emplace(key, mx::compile(f)).first;
   return it->second(in);
@@ -719,6 +721,9 @@ mx::array Model::forward(const mx::array& ids, std::vector<LayerState>& st) cons
     auto [x2, inject2] = next_mix(p + "mlp_hyper_connection");
     pending_x = moe(l, x2);
     pending_inject = inject2;
+    // Prompts: one command buffer per layer. MLX cuts buffers by op count, and a few fused ops
+    // over thousands of rows can outlast the GPU watchdog ("GPU Timeout Error").
+    if (S > 8) mx::async_eval({h, *pending_x, *pending_inject});
   }
   auto out = inject_mix("model.hyper_connection_mixer", h, *pending_x, *pending_inject, true)[1];
   return qlinear("lm_head")(out);
@@ -726,7 +731,13 @@ mx::array Model::forward(const mx::array& ids, std::vector<LayerState>& st) cons
 
 // ---------------------------------------------------------------------------------------------
 
-Runner::Runner(const std::string& path) : model_(path) { reset(); }
+Runner::Runner(const std::string& path) : model_(path) {
+  // Warm up: compile the decode functions (and the Metal kernels) now, on a throwaway context,
+  // so the first answer doesn't pay for it.
+  st_ = model_.make_state();
+  mx::eval(model_.forward(std::vector<int>{model_.config().eos}, st_));
+  reset();
+}
 
 void Runner::reset() { st_ = model_.make_state(); }
 
@@ -741,12 +752,13 @@ int Runner::run(const std::vector<int>& feed, float temp, const std::function<bo
     return mx::astype(t, mx::int32);
   };
   auto t0 = clk::now();
-  // Prompts in pieces of 2048 tokens (mlx-lm's prefill step).
+  // Prompts in pieces (mlx-lm's prefill step is 2048 tokens; INKSPEED_PREFILL=N).
+  static size_t piece_n = std::getenv("INKSPEED_PREFILL") ? std::atoi(std::getenv("INKSPEED_PREFILL")) : 2048;
   std::optional<mx::array> y;
-  for (size_t a = 0; a < feed.size(); a += 2048) {
-    std::vector<int> piece(feed.begin() + a, feed.begin() + std::min(feed.size(), a + 2048));
+  for (size_t a = 0; a < feed.size(); a += piece_n) {
+    std::vector<int> piece(feed.begin() + a, feed.begin() + std::min(feed.size(), a + piece_n));
     auto logits = model_.forward(piece, st_);
-    if (a + 2048 >= feed.size()) y = sample(logits);
+    if (a + piece_n >= feed.size()) y = sample(logits);
     std::vector<mx::array> keep{logits};
     for (auto& s : st_) {
       for (auto* o : {&s.conv, &s.rec, &s.k, &s.v, &s.idx_raw, &s.idx_keys, &s.ple_conv, &s.ple_prev})
